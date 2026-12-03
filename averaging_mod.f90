@@ -36,6 +36,8 @@ subroutine initialize_time_ave()
   use geomvar_mod, only : nr,n_solpts
   use ovar,        only : time,ave_start_time
   use ovar,        only : time_ave_vel_is_axisymm
+  use ovar,        only : time_ave_species_mass_fractions
+  use ovar,        only : time_ave_species_densities
   use flowvar_mod, only : time_ave_variables
   use flowvar_mod, only : uavesp
   use mrf_mod,     only : is_in_mrf
@@ -209,21 +211,25 @@ continue
     !
     ! Add the species partial densities ("$m", useful for Favre averages)
     ! and instantaneous species mass fractions ("Ynnn", Reynolds averages)
-    ! to the list of time averaged variables
+    ! to the list of time averaged variables according to input options
     !
     if (ncs > 0) then
-      do m = 1,ncs
-        write (species_char,'("$",i0)') m
-        time_ave_variables = [ character(len=len(time_ave_variables)) :: &
-                               time_ave_variables(:), &
-                               trim(adjustl(species_char)) ]
-      end do
-      do m = 1,ncs
-        write (ym_tag,'("Y",i3.3)') m
-        time_ave_variables = [ character(len=len(time_ave_variables)) :: &
-                               time_ave_variables(:), &
-                               trim(adjustl(ym_tag)) ]
-      end do
+      if (time_ave_species_densities) then
+        do m = 1,ncs
+          write (species_char,'("$",i0)') m
+          time_ave_variables = [ character(len=len(time_ave_variables)) :: &
+                                 time_ave_variables(:), &
+                                 trim(adjustl(species_char)) ]
+        end do
+      end if
+      if (time_ave_species_mass_fractions) then
+        do m = 1,ncs
+          write (ym_tag,'("Y",i3.3)') m
+          time_ave_variables = [ character(len=len(time_ave_variables)) :: &
+                                 time_ave_variables(:), &
+                                 trim(adjustl(ym_tag)) ]
+        end do
+      end if
     end if
     !
     nvar = size(time_ave_variables)

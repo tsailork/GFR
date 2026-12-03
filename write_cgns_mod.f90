@@ -6282,10 +6282,18 @@ continue
     call add_sol_variables(variable_list,default_list)
   end if
   !
-  ! Add species densities and mass fractions if using a gas mixture
+  ! Add species densities and mass fractions if they exist in the
+  ! time averaged variables
   !
   if (ncs > 0) then
-    call add_sol_variable(variable_list,"SpeciesDensities")
+    species_dens_check: &
+    do m = 1,size(time_ave_variables)
+      varcheck = trim(adjustl(time_ave_variables(m)))
+      if (varcheck(1:1) == "$") then
+        call add_sol_variable(variable_list,"SpeciesDensities")
+        exit species_dens_check
+      end if
+    end do species_dens_check
     mass_frac_check: &
     do m = 1,size(time_ave_variables)
       varcheck = trim(adjustl(time_ave_variables(m)))

@@ -195,6 +195,8 @@ module nml_0001_mod
   use ovar, only : time_ave_file
   use ovar, only : start_averaging_timestep, start_averaging_tstar
   use ovar, only : time_ave_vel_is_axisymm
+  use ovar, only : time_ave_species_mass_fractions
+  use ovar, only : time_ave_species_densities
   use ovar, only : time_scaling_factor
   use ovar, only : spatial_ave_restart_x_and_z_planes
   use ovar, only : spatial_ave_restart_z_planes
@@ -1233,6 +1235,8 @@ subroutine ionml_input()
   ! TIME AVERAGING
   namelist / input / output_time_averaging, time_ave_file, &
                      time_scaling_factor, time_ave_vel_is_axisymm, &
+                     time_ave_species_mass_fractions, &
+                     time_ave_species_densities, &
                      start_averaging_timestep, start_averaging_tstar
   ! SPATIAL AVERAGE RESTART FILES
   namelist / input / spatial_ave_restart_x_and_z_planes, &
@@ -2022,6 +2026,10 @@ continue
                 time_scaling_factor                , 1.0_wp                 )
       call set('Time_Ave_Vel_Is_Axisymm           ',                        &
                 time_ave_vel_is_axisymm            , fals                   )
+      call set('Time_Ave_Species_Mass_Fractions   ',                        &
+                time_ave_species_mass_fractions    , true                   )
+      call set('Time_Ave_Species_Densities        ',                        &
+                time_ave_species_densities         , fals                   )
       call set('Start_Averaging_Timestep          ',                        &
                 start_averaging_timestep           ,-1                      )
       call set('Start_Averaging_Tstar             ',                        &
