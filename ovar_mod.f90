@@ -820,6 +820,8 @@ module ovar
   character(len=:), public, save, allocatable :: time_ave_file
   real(wp),         public, save :: time_scaling_factor      = 1.0_wp
   logical(lk),      public, save :: time_ave_vel_is_axisymm  = fals
+  logical(lk),      public, save :: time_ave_species_mass_fractions = true
+  logical(lk),      public, save :: time_ave_species_densities      = fals
   integer,          public, save :: start_averaging_timestep = -1
   real(wp),         public, save :: start_averaging_tstar    = -one
   !

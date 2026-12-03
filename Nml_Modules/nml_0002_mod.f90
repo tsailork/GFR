@@ -2867,6 +2867,8 @@ subroutine ionml_time_ave()
                       num_saved_time_ave_restarts                    , &
                       time_ave_file                                  , &
                       time_ave_vel_is_axisymm                        , &
+                      time_ave_species_mass_fractions                , &
+                      time_ave_species_densities                     , &
                       start_averaging_timestep                       , &
                       start_averaging_tstar
   !
@@ -2879,6 +2881,8 @@ subroutine ionml_time_ave()
   namelist / nml_time_ave / num_saved_time_ave_restarts
   namelist / nml_time_ave / time_ave_file, &
                             time_ave_vel_is_axisymm, &
+                            time_ave_species_mass_fractions, &
+                            time_ave_species_densities, &
                             start_averaging_timestep, start_averaging_tstar
   !
 continue
@@ -2895,6 +2899,10 @@ continue
                 time_Ave_File                      , ''                     )
       call set('Time_Ave_Vel_Is_Axisymm           ',                        &
                 time_ave_vel_is_axisymm            , fals                   )
+      call set('Time_Ave_Species_Mass_Fractions   ',                        &
+                time_ave_species_mass_fractions    , true                   )
+      call set('Time_Ave_Species_Densities        ',                        &
+                time_ave_species_densities         , fals                   )
       call set('Start_Averaging_Timestep          ',                        &
                 start_averaging_timestep           ,-1                      )
       call set('Start_Averaging_Tstar             ',                        &
