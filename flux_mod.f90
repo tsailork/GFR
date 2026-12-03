@@ -43,6 +43,15 @@ module flux_mod
   real(wp), save, allocatable :: xyzqp(:,:)
   !$ACC DECLARE CREATE(xyzqp)
   !
+  !.. Persistent Workspaces (allocated once, resized only if dimensions change) ..
+  real(wp), save, allocatable :: ifluxes_ws(:,:,:)
+  real(wp), save, allocatable :: vfluxes_ws(:,:,:)
+  real(wp), save, allocatable :: uqp_ws(:,:)
+  real(wp), save, allocatable :: gpqp_ws(:,:)
+  real(wp), save, allocatable :: duqp_ws(:,:,:)
+  real(wp), save, allocatable :: iflxqp_ws(:,:,:)
+  real(wp), save, allocatable :: vflxqp_ws(:,:,:)
+  !
   integer, parameter :: Separate_All_Projections = 0
   integer, parameter :: Separate_BC_Projections = 1
   integer, parameter :: Combine_All_Projections = 2
@@ -983,10 +992,6 @@ subroutine flux_gradient_at_solpts(iter,nst)
   !.. Local Scalars ..
   integer :: l,m,n
   !
-  !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: ifluxes(:,:,:)
-  real(wp), allocatable :: vfluxes(:,:,:)
-  !
   !. Local Saved Scalars ..
   integer, save :: idx = -1
   !
@@ -999,29 +1004,45 @@ continue
   !
   call debug_timer(entering_procedure,pname)
   !
-  allocate ( ifluxes(1:n_solpts,1:nr,1:nq) )
-  allocate ( vfluxes(1:n_solpts,1:nr,1:nq) )
-  !$ACC DATA CREATE(ifluxes,vfluxes)
+  if (.not. allocated(ifluxes_ws)) then
+    allocate ( ifluxes_ws(1:n_solpts,1:nr,1:nq) )
+    !$ACC ENTER DATA CREATE(ifluxes_ws)
+  else if (size(ifluxes_ws,1) /= n_solpts .or. &
+           size(ifluxes_ws,2) /= nr .or. &
+           size(ifluxes_ws,3) /= nq) then
+    !$ACC EXIT DATA DELETE(ifluxes_ws)
+    deallocate ( ifluxes_ws )
+    allocate ( ifluxes_ws(1:n_solpts,1:nr,1:nq) )
+    !$ACC ENTER DATA CREATE(ifluxes_ws)
+  end if
+  !
+  if (.not. allocated(vfluxes_ws)) then
+    allocate ( vfluxes_ws(1:n_solpts,1:nr,1:nq) )
+    !$ACC ENTER DATA CREATE(vfluxes_ws)
+  else if (size(vfluxes_ws,1) /= n_solpts .or. &
+           size(vfluxes_ws,2) /= nr .or. &
+           size(vfluxes_ws,3) /= nq) then
+    !$ACC EXIT DATA DELETE(vfluxes_ws)
+    deallocate ( vfluxes_ws )
+    allocate ( vfluxes_ws(1:n_solpts,1:nr,1:nq) )
+    !$ACC ENTER DATA CREATE(vfluxes_ws)
+  end if
   !
   if (using_quadrature) then
-    call compute_fluxes_at_qdtpts(usp,dusp,ifluxes)
+    call compute_fluxes_at_qdtpts(usp,dusp,ifluxes_ws)
   else
-    call compute_fluxes_at_solpts(usp,gpsp,dusp,ifluxes,vfluxes)
+    call compute_fluxes_at_solpts(usp,gpsp,dusp,ifluxes_ws,vfluxes_ws)
   end if
   !
   ! Transform the fluxes from physical to computation space. The viscous
-  ! fluxes currently stored in vfluxes are no longer needed, so store the
-  ! transformed fluxes in computational space in the vfluxes array.
+  ! fluxes currently stored in vfluxes_ws are no longer needed, so store the
+  ! transformed fluxes in computational space in the vfluxes_ws array.
   !
-  call transform_fluxes(ifluxes,vfluxes)
+  call transform_fluxes(ifluxes_ws,vfluxes_ws)
   !
-  call compute_flux_divergence(vfluxes,iter,nst)
+  call compute_flux_divergence(vfluxes_ws,iter,nst)
   !
-  call add_flux_correction(ifluxes)
-  !
-  !$ACC END DATA
-  deallocate ( vfluxes )
-  deallocate ( ifluxes )
+  call add_flux_correction(ifluxes_ws)
   !
   call debug_timer(leaving_procedure,pname)
   !
@@ -1130,13 +1151,6 @@ subroutine compute_fluxes_at_qdtpts(usp,dusp,ifluxes)
   !.. Local Scalars ..
   integer :: l,m,n
   !
-  !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: uqp(:,:)
-  real(wp), allocatable :: gpqp(:,:)
-  real(wp), allocatable :: duqp(:,:,:)
-  real(wp), allocatable :: iflxqp(:,:,:)
-  real(wp), allocatable :: vflxqp(:,:,:)
-  !
   !.. Local Parameters ..
   character(len=*), parameter :: pname = "compute_fluxes_at_qdtpts"
   !
@@ -1146,65 +1160,98 @@ continue
   !
   call create_xyzqp
   !
-  allocate ( uqp(1:n_qdtpts,1:nq) )
-  allocate ( gpqp(1:n_qdtpts,1:ng) )
-  allocate ( iflxqp(1:n_qdtpts,1:nr,1:nq) )
-  !$ACC ENTER DATA CREATE(uqp,gpqp,iflxqp)
+  if (.not. allocated(uqp_ws)) then
+    allocate ( uqp_ws(1:n_qdtpts,1:nq) )
+    !$ACC ENTER DATA CREATE(uqp_ws)
+  else if (size(uqp_ws,1) /= n_qdtpts .or. size(uqp_ws,2) /= nq) then
+    !$ACC EXIT DATA DELETE(uqp_ws)
+    deallocate ( uqp_ws )
+    allocate ( uqp_ws(1:n_qdtpts,1:nq) )
+    !$ACC ENTER DATA CREATE(uqp_ws)
+  end if
+  if (.not. allocated(gpqp_ws)) then
+    allocate ( gpqp_ws(1:n_qdtpts,1:ng) )
+    !$ACC ENTER DATA CREATE(gpqp_ws)
+  else if (size(gpqp_ws,1) /= n_qdtpts .or. size(gpqp_ws,2) /= ng) then
+    !$ACC EXIT DATA DELETE(gpqp_ws)
+    deallocate ( gpqp_ws )
+    allocate ( gpqp_ws(1:n_qdtpts,1:ng) )
+    !$ACC ENTER DATA CREATE(gpqp_ws)
+  end if
+  if (.not. allocated(iflxqp_ws)) then
+    allocate ( iflxqp_ws(1:n_qdtpts,1:nr,1:nq) )
+    !$ACC ENTER DATA CREATE(iflxqp_ws)
+  else if (size(iflxqp_ws,1) /= n_qdtpts .or. &
+           size(iflxqp_ws,2) /= nr .or. &
+           size(iflxqp_ws,3) /= nq) then
+    !$ACC EXIT DATA DELETE(iflxqp_ws)
+    deallocate ( iflxqp_ws )
+    allocate ( iflxqp_ws(1:n_qdtpts,1:nr,1:nq) )
+    !$ACC ENTER DATA CREATE(iflxqp_ws)
+  end if
   !
   ! Interpolate the conserved variables from the solution points
   ! to the quadrature points
   !
-  call interp_cv_to_qdtpts( usp , uqp , gpqp )
+  call interp_cv_to_qdtpts( usp , uqp_ws , gpqp_ws )
   !
   ! Compute the inviscid fluxes at the quadrature points
   !
-  call invs_flx_cv_gpu( uqp , gpqp , iflxqp , xyzqp )
+  call invs_flx_cv_gpu( uqp_ws , gpqp_ws , iflxqp_ws , xyzqp )
   !
   if (governing_equations == NavierStokes_Eqns) then
     !
     ! Interpolate the derivatives of the conserved variables from
     ! the solution points to the quadrature points
     !
-    allocate ( duqp(1:n_qdtpts,1:nr,1:nq) )
-    allocate ( vflxqp(1:n_qdtpts,1:nr,1:nq) )
-    !$ACC ENTER DATA CREATE(duqp,vflxqp)
+    if (.not. allocated(duqp_ws)) then
+      allocate ( duqp_ws(1:n_qdtpts,1:nr,1:nq) )
+      !$ACC ENTER DATA CREATE(duqp_ws)
+    else if (size(duqp_ws,1) /= n_qdtpts .or. &
+             size(duqp_ws,2) /= nr .or. &
+             size(duqp_ws,3) /= nq) then
+      !$ACC EXIT DATA DELETE(duqp_ws)
+      deallocate ( duqp_ws )
+      allocate ( duqp_ws(1:n_qdtpts,1:nr,1:nq) )
+      !$ACC ENTER DATA CREATE(duqp_ws)
+    end if
+    if (.not. allocated(vflxqp_ws)) then
+      allocate ( vflxqp_ws(1:n_qdtpts,1:nr,1:nq) )
+      !$ACC ENTER DATA CREATE(vflxqp_ws)
+    else if (size(vflxqp_ws,1) /= n_qdtpts .or. &
+             size(vflxqp_ws,2) /= nr .or. &
+             size(vflxqp_ws,3) /= nq) then
+      !$ACC EXIT DATA DELETE(vflxqp_ws)
+      deallocate ( vflxqp_ws )
+      allocate ( vflxqp_ws(1:n_qdtpts,1:nr,1:nq) )
+      !$ACC ENTER DATA CREATE(vflxqp_ws)
+    end if
     !
-    call interp_dusp_to_qdtpts( dusp , duqp )
+    call interp_dusp_to_qdtpts( dusp , duqp_ws )
     !
     ! Compute the viscous fluxes at the quadrature points
     !
-    call visc_flx_cv_gpu( 1 , n_qdtpts , uqp , gpqp , duqp , vflxqp )
+    call visc_flx_cv_gpu( 1 , n_qdtpts , uqp_ws , gpqp_ws , duqp_ws , vflxqp_ws )
     !
     ! Subtract the viscous fluxes from the inviscid fluxes to get
     ! the total flux at the quadrature points
     !
     !$ACC PARALLEL LOOP COLLAPSE(3) &
-    !$ACC&              PRESENT(iflxqp,vflxqp)
+    !$ACC&              PRESENT(iflxqp_ws,vflxqp_ws)
     do m = 1,nq
       do l = 1,nr
         do n = 1,n_qdtpts
-          iflxqp(n,l,m) = iflxqp(n,l,m) - vflxqp(n,l,m)
+          iflxqp_ws(n,l,m) = iflxqp_ws(n,l,m) - vflxqp_ws(n,l,m)
         end do
       end do
     end do
     !
-    !$ACC EXIT DATA DELETE(duqp,vflxqp)
-    deallocate ( vflxqp )
-    deallocate ( duqp )
-    !
   end if
-  !
-  !$ACC EXIT DATA DELETE(uqp,gpqp)
-  deallocate ( gpqp )
-  deallocate ( uqp )
   !
   ! Project the total flux at the quadrature points to the solution polynomial
   ! space and get the value of this polynomial at the solution points
   !
-  call project_fluxes_to_solpts( iflxqp , ifluxes )
-  !
-  !$ACC EXIT DATA DELETE(iflxqp)
-  deallocate ( iflxqp )
+  call project_fluxes_to_solpts( iflxqp_ws , ifluxes )
   !
   call debug_timer(leaving_procedure,pname)
   !

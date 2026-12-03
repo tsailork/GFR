@@ -23,6 +23,10 @@ module upwind_flux_mod
   real(wp), parameter :: upaefix = zero
  !real(wp), parameter :: upaefix = -half
   !
+  !.. Persistent Workspaces (grow-only on leading dimension) ..
+  real(wp), save, allocatable :: lflux_ws(:)
+  real(wp), save, allocatable :: rflux_ws(:)
+  !
 contains
 !
 !###############################################################################
@@ -45,10 +49,6 @@ subroutine upwind_flux_gpu(n1,n2,facenrm,facexyz,face_cv,face_gp,return_value)
   integer  :: i,n,np
   real(wp) :: mfl,mfr
   !
-  !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: lflux(:)
-  real(wp), allocatable :: rflux(:)
-  !
   !. Local Saved Scalars ..
   integer, save :: idx = -1
   !
@@ -61,56 +61,73 @@ continue
   !
   np = size(face_cv,dim=1)
   !
-  allocate ( lflux(1:np) , source=zero )
-  allocate ( rflux(1:np) , source=zero )
-  !$ACC DATA CREATE(lflux,rflux)
+  if (.not. allocated(lflux_ws)) then
+    allocate ( lflux_ws(1:np) )
+    !$ACC ENTER DATA CREATE(lflux_ws)
+  else if (size(lflux_ws,1) < np) then
+    !$ACC EXIT DATA DELETE(lflux_ws)
+    deallocate ( lflux_ws )
+    allocate ( lflux_ws(1:np) )
+    !$ACC ENTER DATA CREATE(lflux_ws)
+  end if
+  if (.not. allocated(rflux_ws)) then
+    allocate ( rflux_ws(1:np) )
+    !$ACC ENTER DATA CREATE(rflux_ws)
+  else if (size(rflux_ws,1) < np) then
+    !$ACC EXIT DATA DELETE(rflux_ws)
+    deallocate ( rflux_ws )
+    allocate ( rflux_ws(1:np) )
+    !$ACC ENTER DATA CREATE(rflux_ws)
+  end if
+  !
+  !$ACC PARALLEL LOOP PRESENT(lflux_ws,rflux_ws)
+  do n = n1,n2
+    lflux_ws(n) = zero
+    rflux_ws(n) = zero
+  end do
   !
   if (invs_flux_method == invs_flux_ROE) then
     !
     call roe_upwind_flux_gpu(n1,n2,facenrm,facexyz,face_cv,face_gp, &
-                             lflux,rflux,return_value)
+                             lflux_ws,rflux_ws,return_value)
     !
   else if (invs_flux_method == invs_flux_Rusanov) then
     !
     call rusanov_upwind_flux_gpu(n1,n2,facenrm,facexyz,face_cv,face_gp, &
-                                 lflux,rflux,return_value)
+                                 lflux_ws,rflux_ws,return_value)
     !
   else if (invs_flux_method == invs_flux_HLLC) then
     !
     call hllc_upwind_flux_gpu(n1,n2,facenrm,face_cv,face_gp, &
-                              lflux,rflux,return_value)
+                              lflux_ws,rflux_ws,return_value)
     !
   else if (invs_flux_method == invs_flux_LDFSS) then
     !
     call ldfss_upwind_flux_gpu(n1,n2,facenrm,face_cv,face_gp, &
-                               lflux,rflux,return_value)
+                               lflux_ws,rflux_ws,return_value)
     !
   else if (invs_flux_method == invs_flux_AUSM_Plus) then
     !
     call ausm_plus_upwind_flux_gpu(n1,n2,facenrm,face_cv,face_gp, &
-                                   lflux,rflux,return_value)
+                                   lflux_ws,rflux_ws,return_value)
     !
   else if (invs_flux_method == invs_flux_Rotated_RHLL) then
     !
     call rotated_rhll_upwind_flux_gpu(n1,n2,facenrm,face_cv,face_gp, &
-                                      lflux,rflux,return_value)
+                                      lflux_ws,rflux_ws,return_value)
     !
   end if
   !
   if (ncs > 0) then
-    !$ACC PARALLEL LOOP COLLAPSE(2) PRESENT(face_cv,lflux,rflux,return_value)
+    !$ACC PARALLEL LOOP COLLAPSE(2) PRESENT(face_cv,lflux_ws,rflux_ws,return_value)
     do i = 1,ncs
       do n = n1,n2
         mfl = face_cv(n,i,1)/face_cv(n,nec,1)
         mfr = face_cv(n,i,2)/face_cv(n,nec,2)
-        return_value(n,i) = mfl*lflux(n) + mfr*rflux(n)
+        return_value(n,i) = mfl*lflux_ws(n) + mfr*rflux_ws(n)
       end do
     end do
   end if
-  !
-  !$ACC END DATA
-  deallocate ( lflux )
-  deallocate ( rflux )
   !
   call solver_timer(leaving_procedure,pname,idx)
   !
