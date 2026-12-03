@@ -40,18 +40,21 @@ ifdef TECDIR
   TECLIB  := -lteciompi -lstdc++
 endif
 
-ifeq "$(COMPFAMILY)" "intel"
+ifneq (,$(filter $(COMPFAMILY),intel oneapi))
   ifdef MKLDIR
-    ifdef ENABLE_MKL_BLAS
-      MKLFPP += -DUSE_INTEL_MKL_BLAS
-      MKLLIB += -lmkl_blas95_lp64
-    endif
-    ifdef ENABLE_MKL_LAPACK
-      MKLFPP += -DUSE_INTEL_MKL_LAPACK
-      MKLLIB += -lmkl_lapack95_lp64
-    endif
-    ifdef MKLFPP
-      MKLFLAG := -qmkl=sequential
+    MKL_LIB_PRESENT := $(wildcard $(MKLDIR)/lib/intel64/libmkl_core.* $(MKLDIR)/lib/libmkl_core.*)
+    ifneq "$(MKL_LIB_PRESENT)" ""
+      ifdef ENABLE_MKL_BLAS
+        MKLFPP += -DUSE_INTEL_MKL_BLAS
+        MKLLIB += -lmkl_blas95_lp64
+      endif
+      ifdef ENABLE_MKL_LAPACK
+        MKLFPP += -DUSE_INTEL_MKL_LAPACK
+        MKLLIB += -lmkl_lapack95_lp64
+      endif
+      ifdef MKLFPP
+        MKLFLAG := -qmkl=sequential
+      endif
     endif
   endif
 endif
@@ -256,6 +259,8 @@ clean:
 .PHONY: dump-variables
 dump-variables:
 	$(QUIET) echo "FC = $(FC)"
+	$(QUIET) echo "CC = $(CC)"
+	$(QUIET) echo "CRAY_PE = '$(CRAY_PE)'"
 	$(QUIET) echo "FPP = $(FPP)"
 	$(QUIET) echo "FCBASE = $(FCBASE)"
 	$(QUIET) echo "ADDFLAGS = $(ADDFLAGS)"
@@ -268,6 +273,7 @@ dump-variables:
 	$(QUIET) echo "EXECUTABLE = $(EXECUTABLE)"
 	$(QUIET) echo "COMPFAMILY = '$(COMPFAMILY)'"
 	$(QUIET) echo "COMPILER = '$(COMPILER)'"
+	$(QUIET) echo "MKLFLAG = '$(MKLFLAG)'"
 	$(QUIET) echo "FINC = '$(FINC)'"
 	$(QUIET) echo "LIBDIR = '$(LIBDIR)'"
 	$(QUIET) echo "FLIB = '$(FLIB)'"
@@ -289,11 +295,21 @@ ifeq "$(COMPFAMILY)" "intel"
 	     -fpe0 -fpe-all=0 -fp-stack-check \
 	     -diag-disable=10182,10448
   #------------------------------------------------------------
-  OPTFLAGS  := -O3 -ip -fma
+  IPFLAG    ?= -ip
+  ALIGN64   := -align array64byte
+  SIMDFLAG  := -qopenmp-simd
+  ifneq (,$(filter $(CRAY_CPU_TARGET),x86-spr x86-skylake x86-cascadelake x86-genoa x86-turin))
+    ZMMFLAG := -qopt-zmm-usage=high
+  endif
+  OPTFLAGS  := -O3 $(IPFLAG) -fma $(ALIGN64) $(SIMDFLAG) $(ZMMFLAG)
   AITKENOPT := $(OPTFLAGS) -march=core-avx2
   ATHENAOPT := $(AITKENOPT) -diag-disable=10121,10448 \
 	       -mavx512f -mavx512dq -mavx512bw -mavx512vl
-  HOSTOPT   := $(OPTFLAGS) -xHost
+  ifeq "$(CRAY_PE)" "1"
+    HOSTOPT := $(OPTFLAGS)
+  else
+    HOSTOPT := $(OPTFLAGS) -xHost
+  endif
 #===============================================================================
 else ifeq "$(COMPFAMILY)" "oneapi"
   # Intel OneAPI compiler (ifx) flags
@@ -308,11 +324,21 @@ else ifeq "$(COMPFAMILY)" "oneapi"
   DBGFLAG := -check all,nouninit -debug all -ftrapuv \
 	     -fpe0 -fpe-all=0 -diag-disable=10182
   #------------------------------------------------------------
-  OPTFLAGS  := -O3 -fma
+  IPFLAG    ?= -ipo
+  ALIGN64   := -align array64byte
+  SIMDFLAG  := -qopenmp-simd
+  ifneq (,$(filter $(CRAY_CPU_TARGET),x86-spr x86-skylake x86-cascadelake x86-genoa x86-turin))
+    ZMMFLAG := -qopt-zmm-usage=high
+  endif
+  OPTFLAGS  := -O3 $(IPFLAG) -fma $(ALIGN64) $(SIMDFLAG) $(ZMMFLAG)
   AITKENOPT := $(OPTFLAGS) -march=core-avx2
   ATHENAOPT := $(AITKENOPT) -diag-disable=10121 \
 	       -mavx512f -mavx512dq -mavx512bw -mavx512vl
-  HOSTOPT   := $(OPTFLAGS) -xHost
+  ifeq "$(CRAY_PE)" "1"
+    HOSTOPT := $(OPTFLAGS)
+  else
+    HOSTOPT := $(OPTFLAGS) -xHost
+  endif
 #===============================================================================
 else ifeq "$(COMPFAMILY)" "aocc"
   # AOCC compiler (flang) flags
@@ -373,14 +399,18 @@ else ifeq "$(COMPFAMILY)" "gnu"
   OMPFLAG     := -fopenmp
   REALLOCFLAG := -frealloc-lhs
   TRACEFLAG   := -fbacktrace -g
-  CMPFLAGS    := -DSPECIAL_FOR_GNU -DDISABLE_DTIO
+  CMPFLAGS    := -DSPECIAL_FOR_GNU -DDISABLE_DTIO -fallow-argument-mismatch -ffree-line-length-none
   #------------------------------------------------------------
   DBGFLAG := -fcheck=all -Wall -Wextra -Wuninitialized
   #------------------------------------------------------------
-  OPTFLAGS  := -O3
+  OPTFLAGS  := -O3 -fopenmp-simd
   AITKENOPT := $(OPTFLAGS) -march=znver2
   ATHENAOPT := $(OPTFLAGS) -march=znver5
-  HOSTOPT   := $(OPTFLAGS) -march=native -mtune=znver2
+  ifeq "$(CRAY_PE)" "1"
+    HOSTOPT := $(OPTFLAGS)
+  else
+    HOSTOPT := $(OPTFLAGS) -march=native -mtune=znver2
+  endif
 #===============================================================================
 else ifeq "$(COMPFAMILY)" "nvidia"
   # NVIDIA compiler flags
