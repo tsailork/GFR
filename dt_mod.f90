@@ -15,6 +15,17 @@ module dt_mod
   public :: get_dtsp
   public :: checks_on_dtmin
   !
+  !.. Persistent Workspaces (grow-only on leading dimension) ..
+  real(wp), save, allocatable :: dt_sp_ws(:)
+  real(wp), save, allocatable :: viscl_ws(:)
+  real(wp), save, allocatable :: viscr_ws(:)
+  real(wp), save, allocatable :: psq_ws(:,:)
+  real(wp), save, allocatable :: eigni_ws(:,:)
+  real(wp), save, allocatable :: dt_fp_ws(:,:)
+  real(wp), save, allocatable :: dt_cell_ws(:)
+  real(wp), save, allocatable :: aspd_ws(:)
+  logical(lk), save :: psq_ws_initialized = fals
+  !
 contains
 !
 !###############################################################################
@@ -39,9 +50,6 @@ subroutine get_dtsp(dtmin,final_timestep_from_stop_request,skip_updates)
   real(wp)    :: dtmin_new
   logical(lk) :: update_dt_values
   !
-  !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: dt_sp(:)
-  !
   !. Local Saved Scalars ..
   integer, save :: idx = -1
   !
@@ -59,23 +67,30 @@ continue
     update_dt_values = (.not. skip_updates)
   end if
   !
-  allocate ( dt_sp(1:n_solpts) )
-  !$ACC DATA CREATE(dt_sp)
+  if (.not. allocated(dt_sp_ws)) then
+    allocate ( dt_sp_ws(1:n_solpts) )
+    !$ACC ENTER DATA CREATE(dt_sp_ws)
+  else if (size(dt_sp_ws,1) < n_solpts) then
+    !$ACC EXIT DATA DELETE(dt_sp_ws)
+    deallocate ( dt_sp_ws )
+    allocate ( dt_sp_ws(1:n_solpts) )
+    !$ACC ENTER DATA CREATE(dt_sp_ws)
+  end if
   !
   if (Timestep_Type == Constant_Timestep) then
     !
     call get_current_cfl(current_cfl)
     !
-    call get_constant_timestep(dtmin_new,dt_sp)
+    call get_constant_timestep(dtmin_new,dt_sp_ws)
     !
   else if (abs(Timestep_Type) == Cell_Timestep) then
     !
     call get_current_cfl(current_cfl)
     !
     if (Timestep_Type == Global_Cell_Timestep) then
-      call get_cell_global_timestep(dtmin_new,dt_sp)
+      call get_cell_global_timestep(dtmin_new,dt_sp_ws)
     else if (Timestep_Type == Local_Cell_Timestep) then
-      call get_cell_local_timestep(dtmin_new,dt_sp)
+      call get_cell_local_timestep(dtmin_new,dt_sp_ws)
     end if
     !
   else if (abs(Timestep_Type) == Point_Timestep) then
@@ -83,9 +98,9 @@ continue
     call get_current_cfl(current_cfl)
     !
     if (Timestep_Type == Global_Point_Timestep) then
-      call get_point_global_timestep(dtmin_new,dt_sp)
+      call get_point_global_timestep(dtmin_new,dt_sp_ws)
     else if (Timestep_Type == Local_Point_Timestep) then
-      call get_point_local_timestep(dtmin_new,dt_sp)
+      call get_point_local_timestep(dtmin_new,dt_sp_ws)
     end if
     !
   end if
@@ -93,7 +108,7 @@ continue
   ! Perform some checks on dtmin_new to make sure the time of the new solution
   ! doesnt skip past a milestone for output or final solution time
   !
-  call checks_on_dtmin(dtmin_new,dt_sp,final_timestep_from_stop_request, &
+  call checks_on_dtmin(dtmin_new,dt_sp_ws,final_timestep_from_stop_request, &
                        skip_updates)
   !
   ! If the optional input skip_updates is not present or is present and false,
@@ -101,9 +116,9 @@ continue
   !
   if (update_dt_values) then
     !
-    !$ACC PARALLEL LOOP PRESENT(dt_sp,dtsp)
+    !$ACC PARALLEL LOOP PRESENT(dt_sp_ws,dtsp)
     do n = 1,n_solpts
-      dtsp(n) = dt_sp(n)
+      dtsp(n) = dt_sp_ws(n)
     end do
     !
     ! Update dtmin and d_t with the new dtmin
@@ -133,9 +148,6 @@ continue
     current_CFL = dtmin / dtmin_new
     !
   end if
-  !
-  !$ACC END DATA
-  deallocate ( dt_sp )
   !
   call debug_timer(leaving_procedure,pname)
   !
@@ -284,14 +296,6 @@ subroutine get_cell_global_timestep(dtmin,dt_sp)
   real(wp) :: dtl,hl,lcl
   real(wp) :: dtr,hr,rcl
   !
-  !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: viscl(:)
-  real(wp), allocatable :: viscr(:)
-  real(wp), allocatable :: eigni(:,:)
-  real(wp), allocatable :: psq(:,:)
-  real(wp), allocatable :: dt_fp(:,:)
-  real(wp), allocatable :: dt_cell(:)
-  !
   integer, parameter :: make_p_plus_one = 0
  !integer, parameter :: make_p_plus_one = 1
   !
@@ -301,20 +305,60 @@ continue
   !
   call debug_timer(entering_procedure,pname)
   !
-  allocate ( viscl(1:n_flxpts) )
-  allocate ( viscr(1:n_flxpts) )
-  allocate ( psq(1:n_flxpts,1:2) )
-  allocate ( eigni(1:n_flxpts,1:2) )
-  allocate ( dt_fp(1:n_flxpts,1:2) )
-  !
-  !$ACC DATA CREATE(viscl,viscr,eigni,psq,dt_fp)
+  if (.not. allocated(viscl_ws)) then
+    allocate ( viscl_ws(1:n_flxpts) )
+    !$ACC ENTER DATA CREATE(viscl_ws)
+  else if (size(viscl_ws,1) < n_flxpts) then
+    !$ACC EXIT DATA DELETE(viscl_ws)
+    deallocate ( viscl_ws )
+    allocate ( viscl_ws(1:n_flxpts) )
+    !$ACC ENTER DATA CREATE(viscl_ws)
+  end if
+  if (.not. allocated(viscr_ws)) then
+    allocate ( viscr_ws(1:n_flxpts) )
+    !$ACC ENTER DATA CREATE(viscr_ws)
+  else if (size(viscr_ws,1) < n_flxpts) then
+    !$ACC EXIT DATA DELETE(viscr_ws)
+    deallocate ( viscr_ws )
+    allocate ( viscr_ws(1:n_flxpts) )
+    !$ACC ENTER DATA CREATE(viscr_ws)
+  end if
+  if (.not. allocated(psq_ws)) then
+    allocate ( psq_ws(1:n_flxpts,1:2) )
+    !$ACC ENTER DATA CREATE(psq_ws)
+    psq_ws_initialized = fals
+  else if (size(psq_ws,1) < n_flxpts .or. size(psq_ws,2) /= 2) then
+    !$ACC EXIT DATA DELETE(psq_ws)
+    deallocate ( psq_ws )
+    allocate ( psq_ws(1:n_flxpts,1:2) )
+    !$ACC ENTER DATA CREATE(psq_ws)
+    psq_ws_initialized = fals
+  end if
+  if (.not. allocated(eigni_ws)) then
+    allocate ( eigni_ws(1:n_flxpts,1:2) )
+    !$ACC ENTER DATA CREATE(eigni_ws)
+  else if (size(eigni_ws,1) < n_flxpts .or. size(eigni_ws,2) /= 2) then
+    !$ACC EXIT DATA DELETE(eigni_ws)
+    deallocate ( eigni_ws )
+    allocate ( eigni_ws(1:n_flxpts,1:2) )
+    !$ACC ENTER DATA CREATE(eigni_ws)
+  end if
+  if (.not. allocated(dt_fp_ws)) then
+    allocate ( dt_fp_ws(1:n_flxpts,1:2) )
+    !$ACC ENTER DATA CREATE(dt_fp_ws)
+  else if (size(dt_fp_ws,1) < n_flxpts .or. size(dt_fp_ws,2) /= 2) then
+    !$ACC EXIT DATA DELETE(dt_fp_ws)
+    deallocate ( dt_fp_ws )
+    allocate ( dt_fp_ws(1:n_flxpts,1:2) )
+    !$ACC ENTER DATA CREATE(dt_fp_ws)
+  end if
   !
   n1 = 1
   n2 = n_flxpts
   !
   ! First, compute the left and right inviscid eigenvalues at each flux point
   !
-  call invs_eigenvalue(n1,n2,faceusp,facegpsp,facenrm,facexyz,eigni)
+  call invs_eigenvalue(n1,n2,faceusp,facegpsp,facenrm,facexyz,eigni_ws)
   !
   ! Copy the left and right viscosities into the local arrays.
   ! NOTE: This is done because facegpsp(:,nvisc,:) doesnt exist for an
@@ -324,75 +368,81 @@ continue
   !       of the loop to compute the final time step size.
   !
   if (governing_equations == NavierStokes_Eqns) then
-    call compute_viscous_diffusivity(n1,n2,faceusp,facegpsp,viscl,viscr)
+    call compute_viscous_diffusivity(n1,n2,faceusp,facegpsp,viscl_ws,viscr_ws)
   else
-    !$ACC PARALLEL LOOP PRESENT(viscl,viscr)
+    !$ACC PARALLEL LOOP PRESENT(viscl_ws,viscr_ws)
     do n = n1,n2
-      viscl(n) = zero
-      viscr(n) = zero
+      viscl_ws(n) = zero
+      viscr_ws(n) = zero
     end do
   end if
   !
   dtmin = huge(zero)
   !
-  !$ACC PARALLEL LOOP GANG VECTOR_LENGTH(32) &
-  !$ACC&                   PRESENT(face,cell,psq)
-  do nf = 1,nfbnd
+  if (.not. psq_ws_initialized) then
     !
-    f1 = face(nf)%beg_fp
-    f2 = face(nf)%end_fp
-    !
-    left_cell  = face(nf)%left%cell
-    left_geom  = cell(left_cell)%geom
-    left_order = cell(left_cell)%order
-    !
-    lcl = cl(left_geom)
-    !
-    !$ACC LOOP VECTOR
-    do kf = f1,f2
-      psq(kf,1) = lcl * real( (left_order+make_p_plus_one)**2 , kind=wp )
-      psq(kf,2) = lcl * real( (left_order+make_p_plus_one)**2 , kind=wp )
+    !$ACC PARALLEL LOOP GANG VECTOR_LENGTH(32) &
+    !$ACC&                   PRESENT(face,cell,psq_ws)
+    do nf = 1,nfbnd
+      !
+      f1 = face(nf)%beg_fp
+      f2 = face(nf)%end_fp
+      !
+      left_cell  = face(nf)%left%cell
+      left_geom  = cell(left_cell)%geom
+      left_order = cell(left_cell)%order
+      !
+      lcl = cl(left_geom)
+      !
+      !$ACC LOOP VECTOR
+      do kf = f1,f2
+        psq_ws(kf,1) = lcl * real( (left_order+make_p_plus_one)**2 , kind=wp )
+        psq_ws(kf,2) = lcl * real( (left_order+make_p_plus_one)**2 , kind=wp )
+      end do
+      !
     end do
     !
-  end do
-  !
-  !$ACC PARALLEL LOOP GANG VECTOR_LENGTH(32) &
-  !$ACC&                   PRESENT(face,cell,psq)
-  do nf = nfbnd+1,nface
-    !
-    f1 = face(nf)%beg_fp
-    f2 = face(nf)%end_fp
-    !
-    left_cell  = face(nf)%left%cell
-    right_cell = face(nf)%right%cell
-    !
-    left_geom  = cell(left_cell)%geom
-    left_order = cell(left_cell)%order
-    !
-    right_geom  = cell(right_cell)%geom
-    right_order = cell(right_cell)%order
-    !
-    lcl = cl(left_geom)
-    rcl = cl(right_geom)
-    !
-    !$ACC LOOP VECTOR
-    do kf = f1,f2
-      psq(kf,1) = lcl * real( (left_order +make_p_plus_one)**2 , kind=wp )
-      psq(kf,2) = rcl * real( (right_order+make_p_plus_one)**2 , kind=wp )
+    !$ACC PARALLEL LOOP GANG VECTOR_LENGTH(32) &
+    !$ACC&                   PRESENT(face,cell,psq_ws)
+    do nf = nfbnd+1,nface
+      !
+      f1 = face(nf)%beg_fp
+      f2 = face(nf)%end_fp
+      !
+      left_cell  = face(nf)%left%cell
+      right_cell = face(nf)%right%cell
+      !
+      left_geom  = cell(left_cell)%geom
+      left_order = cell(left_cell)%order
+      !
+      right_geom  = cell(right_cell)%geom
+      right_order = cell(right_cell)%order
+      !
+      lcl = cl(left_geom)
+      rcl = cl(right_geom)
+      !
+      !$ACC LOOP VECTOR
+      do kf = f1,f2
+        psq_ws(kf,1) = lcl * real( (left_order +make_p_plus_one)**2 , kind=wp )
+        psq_ws(kf,2) = rcl * real( (right_order+make_p_plus_one)**2 , kind=wp )
+      end do
+      !
     end do
     !
-  end do
+    psq_ws_initialized = true
+    !
+  end if
   !
   !$ACC PARALLEL LOOP REDUCTION(min:dtmin) &
-  !$ACC&              PRESENT(facejac,eigni,viscl,psq,dt_fp)
+  !$ACC&              PRESENT(facejac,eigni_ws,viscl_ws,psq_ws,dt_fp_ws)
   do kf = 1,n_bnd_flxpts
     !
     ! NOTE: facejac is actually area/facejac
     !
-    hl = psq(kf,1) * half * facejac(kf,1)
+    hl = psq_ws(kf,1) * half * facejac(kf,1)
     !
-    eigni_fp = eigni(kf,1)
-    eignv_fp = hl * viscl(kf)
+    eigni_fp = eigni_ws(kf,1)
+    eignv_fp = hl * viscl_ws(kf)
     !
     dtl = current_CFL / (hl * (eigni_fp + eignv_fp))
     !
@@ -405,22 +455,22 @@ continue
     !
     dtmin = min(dtmin,dtl)
     !
-    dt_fp(kf,1) = dtl
-    dt_fp(kf,2) = dtl
+    dt_fp_ws(kf,1) = dtl
+    dt_fp_ws(kf,2) = dtl
     !
   end do
   !
   !$ACC PARALLEL LOOP REDUCTION(min:dtmin) &
-  !$ACC&              PRESENT(facejac,eigni,viscl,viscr,psq,dt_fp)
+  !$ACC&              PRESENT(facejac,eigni_ws,viscl_ws,viscr_ws,psq_ws,dt_fp_ws)
   do kf = n_bnd_flxpts+1,n_flxpts
     !
     ! NOTE: facejac is actually area/facejac
     !
-    hl = half * psq(kf,1) * facejac(kf,1)
-    hr = half * psq(kf,2) * facejac(kf,2)
+    hl = half * psq_ws(kf,1) * facejac(kf,1)
+    hr = half * psq_ws(kf,2) * facejac(kf,2)
     !
-    eigni_fp = max( eigni(kf,1) , eigni(kf,2) )
-    eignv_fp = max( hl * viscl(kf) , hr * viscr(kf) )
+    eigni_fp = max( eigni_ws(kf,1) , eigni_ws(kf,2) )
+    eignv_fp = max( hl * viscl_ws(kf) , hr * viscr_ws(kf) )
     !
     dtl = current_CFL / (max(hl,hr) * (eigni_fp + eignv_fp))
 #ifdef IGNORE_NEGATIVE_TIMESTEPS
@@ -433,36 +483,44 @@ continue
    !dtr = CFL / (hr * (eigni_fp + eignv_fp))
    !dtmin = min(dtmin,dtl,dtr)
     !
-    dt_fp(kf,1) = current_CFL / (hl * (eigni(kf,1) + hl*viscl(kf)) )
-    dt_fp(kf,2) = current_CFL / (hr * (eigni(kf,2) + hr*viscr(kf)) )
+    dt_fp_ws(kf,1) = current_CFL / (hl * (eigni_ws(kf,1) + hl*viscl_ws(kf)) )
+    dt_fp_ws(kf,2) = current_CFL / (hr * (eigni_ws(kf,2) + hr*viscr_ws(kf)) )
     !
   end do
   !
   if (allocated(dt_save)) then
-    dt_cell = init_array(ncell,huge(zero)) ! F2003 AUTO-REALLOC
+    if (.not. allocated(dt_cell_ws)) then
+      allocate ( dt_cell_ws(1:ncell) )
+      !$ACC ENTER DATA CREATE(dt_cell_ws)
+    else if (size(dt_cell_ws,1) < ncell) then
+      !$ACC EXIT DATA DELETE(dt_cell_ws)
+      deallocate ( dt_cell_ws )
+      allocate ( dt_cell_ws(1:ncell) )
+      !$ACC ENTER DATA CREATE(dt_cell_ws)
+    end if
+    dt_cell_ws(1:ncell) = huge(zero)
     do nf = 1,nfbnd
       f1 = face(nf)%beg_fp
       f2 = face(nf)%end_fp
       left_cell = face(nf)%left%cell
-      dtl = minval(dt_fp(f1:f2,1))
-      dt_cell(left_cell) = min(dt_cell(left_cell),dtl)
+      dtl = minval(dt_fp_ws(f1:f2,1))
+      dt_cell_ws(left_cell) = min(dt_cell_ws(left_cell),dtl)
     end do
     do nf = nfbnd+1,nface
       f1 = face(nf)%beg_fp
       f2 = face(nf)%end_fp
       left_cell = face(nf)%left%cell
       right_cell = face(nf)%right%cell
-      dtl = minval(dt_fp(f1:f2,1))
-      dtr = minval(dt_fp(f1:f2,2))
-      dt_cell(left_cell) = min(dt_cell(left_cell),dtl)
-      dt_cell(right_cell) = min(dt_cell(right_cell),dtr)
+      dtl = minval(dt_fp_ws(f1:f2,1))
+      dtr = minval(dt_fp_ws(f1:f2,2))
+      dt_cell_ws(left_cell) = min(dt_cell_ws(left_cell),dtl)
+      dt_cell_ws(right_cell) = min(dt_cell_ws(right_cell),dtr)
     end do
     do nc = 1,ncell
       n1 = cell(nc)%beg_sp
       n2 = cell(nc)%end_sp
-      dt_save(n1:n2) = dt_cell(nc)
+      dt_save(n1:n2) = dt_cell_ws(nc)
     end do
-    deallocate ( dt_cell )
   end if
   !
   ! Get the minimum timestep across all processors
@@ -480,13 +538,6 @@ continue
   do n = 1,n_solpts
     dt_sp(n) = dtmin
   end do
-  !
-  !$ACC END DATA
-  deallocate ( psq )
-  deallocate ( eigni )
-  deallocate ( viscr )
-  deallocate ( viscl )
-  deallocate ( dt_fp )
   !
   call debug_timer(leaving_procedure,pname)
   !
@@ -521,12 +572,6 @@ subroutine get_cell_local_timestep(dtmin,dt_sp)
   real(wp) :: dtl,hl,psql
   real(wp) :: dtr,hr,psqr
   !
-  !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: viscl(:)
-  real(wp), allocatable :: viscr(:)
-  real(wp), allocatable :: dt_cell(:)
-  real(wp), allocatable :: eigni(:,:)
-  !
   integer, parameter :: make_p_plus_one = 0
  !integer, parameter :: make_p_plus_one = 1
   !
@@ -536,19 +581,49 @@ continue
   !
   call debug_timer(entering_procedure,pname)
   !
-  allocate ( viscl(1:n_flxpts) )
-  allocate ( viscr(1:n_flxpts) )
-  allocate ( dt_cell(1:ncell) )
-  allocate ( eigni(1:n_flxpts,1:2) )
-  !
-  !$ACC DATA CREATE(viscl,viscr,eigni,dt_cell)
+  if (.not. allocated(viscl_ws)) then
+    allocate ( viscl_ws(1:n_flxpts) )
+    !$ACC ENTER DATA CREATE(viscl_ws)
+  else if (size(viscl_ws,1) < n_flxpts) then
+    !$ACC EXIT DATA DELETE(viscl_ws)
+    deallocate ( viscl_ws )
+    allocate ( viscl_ws(1:n_flxpts) )
+    !$ACC ENTER DATA CREATE(viscl_ws)
+  end if
+  if (.not. allocated(viscr_ws)) then
+    allocate ( viscr_ws(1:n_flxpts) )
+    !$ACC ENTER DATA CREATE(viscr_ws)
+  else if (size(viscr_ws,1) < n_flxpts) then
+    !$ACC EXIT DATA DELETE(viscr_ws)
+    deallocate ( viscr_ws )
+    allocate ( viscr_ws(1:n_flxpts) )
+    !$ACC ENTER DATA CREATE(viscr_ws)
+  end if
+  if (.not. allocated(dt_cell_ws)) then
+    allocate ( dt_cell_ws(1:ncell) )
+    !$ACC ENTER DATA CREATE(dt_cell_ws)
+  else if (size(dt_cell_ws,1) < ncell) then
+    !$ACC EXIT DATA DELETE(dt_cell_ws)
+    deallocate ( dt_cell_ws )
+    allocate ( dt_cell_ws(1:ncell) )
+    !$ACC ENTER DATA CREATE(dt_cell_ws)
+  end if
+  if (.not. allocated(eigni_ws)) then
+    allocate ( eigni_ws(1:n_flxpts,1:2) )
+    !$ACC ENTER DATA CREATE(eigni_ws)
+  else if (size(eigni_ws,1) < n_flxpts .or. size(eigni_ws,2) /= 2) then
+    !$ACC EXIT DATA DELETE(eigni_ws)
+    deallocate ( eigni_ws )
+    allocate ( eigni_ws(1:n_flxpts,1:2) )
+    !$ACC ENTER DATA CREATE(eigni_ws)
+  end if
   !
   n1 = 1
   n2 = n_flxpts
   !
   ! First, compute the left and right inviscid eigenvalues at each flux point
   !
-  call invs_eigenvalue(n1,n2,faceusp,facegpsp,facenrm,facexyz,eigni)
+  call invs_eigenvalue(n1,n2,faceusp,facegpsp,facenrm,facexyz,eigni_ws)
   !
   ! Copy the left and right viscosities into the local arrays.
   ! NOTE: This is done because facegpsp(:,nvisc,:) doesnt exist for an
@@ -558,25 +633,25 @@ continue
   !       of the loop to compute the final time step size.
   !
   if (governing_equations == NavierStokes_Eqns) then
-    call compute_viscous_diffusivity(n1,n2,faceusp,facegpsp,viscl,viscr)
+    call compute_viscous_diffusivity(n1,n2,faceusp,facegpsp,viscl_ws,viscr_ws)
   else
-    !$ACC PARALLEL LOOP PRESENT(viscl,viscr)
+    !$ACC PARALLEL LOOP PRESENT(viscl_ws,viscr_ws)
     do n = n1,n2
-      viscl(n) = zero
-      viscr(n) = zero
+      viscl_ws(n) = zero
+      viscr_ws(n) = zero
     end do
   end if
   !
   dtmin = huge(zero)
-  !$ACC PARALLEL LOOP
+  !$ACC PARALLEL LOOP PRESENT(dt_cell_ws)
   do nc = 1,ncell
-    dt_cell(nc) = dtmin
+    dt_cell_ws(nc) = dtmin
   end do
   !
   !$ACC PARALLEL LOOP GANG &
   !$ACC&              VECTOR_LENGTH(32) &
   !$ACC&              PRESENT(face,cell,facejac) &
-  !$ACC&              PRESENT(dt_cell,eigni,viscl)
+  !$ACC&              PRESENT(dt_cell_ws,eigni_ws,viscl_ws)
   do nf = 1,nfbnd
     !
     left_cell = face(nf)%left%cell  ! left  cell on face
@@ -589,7 +664,7 @@ continue
     !
     psql = half*cl(left_geom)*real( (left_order+make_p_plus_one)**2 , kind=wp )
     !
-    dtl = dt_cell(left_cell)
+    dtl = dt_cell_ws(left_cell)
     !
     !$ACC LOOP VECTOR REDUCTION(min:dtl)
     do k = 1,nfp
@@ -600,8 +675,8 @@ continue
       !
       hl = psql * facejac(kf,1)
       !
-      eigni_fp = eigni(kf,1)
-      eignv_fp = hl * viscl(kf)
+      eigni_fp = eigni_ws(kf,1)
+      eignv_fp = hl * viscl_ws(kf)
       !
       ! Compute the timestep for this flux point
       !
@@ -609,14 +684,14 @@ continue
       !
     end do
     !
-    dt_cell(left_cell) = dtl
+    dt_cell_ws(left_cell) = dtl
     !
   end do
   !
   !$ACC PARALLEL LOOP GANG &
   !$ACC&              VECTOR_LENGTH(32) &
   !$ACC&              PRESENT(face,cell,facejac) &
-  !$ACC&              PRESENT(dt_cell,eigni,viscl,viscr)
+  !$ACC&              PRESENT(dt_cell_ws,eigni_ws,viscl_ws,viscr_ws)
   do nf = nfbnd+1,nface
     !
     left_cell  = face(nf)%left%cell  ! left  cell on face
@@ -636,8 +711,8 @@ continue
     psqr = half * cl(right_geom) &
                 * real( (right_order+make_p_plus_one)**2 , kind=wp )
     !
-    dtl = dt_cell(left_cell)
-    dtr = dt_cell(right_cell)
+    dtl = dt_cell_ws(left_cell)
+    dtr = dt_cell_ws(right_cell)
     !
     !$ACC LOOP VECTOR REDUCTION(min:dtl,dtr)
     do k = 1,nfp
@@ -650,8 +725,8 @@ continue
       hl = psql * facejac(kf,1)
       hr = psqr * facejac(kf,2)
       !
-      eigni_fp = max( eigni(kf,1) , eigni(kf,2) )
-      eignv_fp = max( hl * viscl(kf) , hr * viscr(kf) )
+      eigni_fp = max( eigni_ws(kf,1) , eigni_ws(kf,2) )
+      eignv_fp = max( hl * viscl_ws(kf) , hr * viscr_ws(kf) )
       !
       ! Compute the timestep for this flux point
       !
@@ -660,29 +735,23 @@ continue
       !
     end do
     !
-    dt_cell(left_cell)  = dtl
-    dt_cell(right_cell) = dtr
+    dt_cell_ws(left_cell)  = dtl
+    dt_cell_ws(right_cell) = dtr
     !
   end do
   !
   !$ACC PARALLEL LOOP VECTOR_LENGTH(32) &
   !$ACC&              REDUCTION(min:dtmin) &
-  !$ACC&              PRESENT(cell,dt_cell,dt_sp)
+  !$ACC&              PRESENT(cell,dt_cell_ws,dt_sp)
   do nc = 1,ncell
     n1 = cell(nc)%beg_sp
     n2 = cell(nc)%end_sp
-    dtc = dt_cell(nc)
+    dtc = dt_cell_ws(nc)
     dtmin = min(dtmin,dtc)
     do n = n1,n2
       dt_sp(n) = dtc
     end do
   end do
-  !
-  !$ACC END DATA
-  deallocate ( eigni )
-  deallocate ( dt_cell )
-  deallocate ( viscr )
-  deallocate ( viscl )
   !
   ! Get the minimum timestep across all processors
   !
@@ -1021,9 +1090,6 @@ subroutine get_point_global_timestep(dtmin,dt_sp)
   real(wp) :: rho_inv,pres,gamm
   real(wp) :: x,y,z,x_r,y_r,z_r
   !
-  !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: aspd(:)
-  !
   !.. Local Parameters ..
   character(len=*), parameter :: pname = "get_point_global_timestep"
   !
@@ -1034,30 +1100,37 @@ continue
   !
   call debug_timer(entering_procedure,pname)
   !
-  allocate ( aspd(1:n_solpts) )
-  !$ACC DATA CREATE(aspd)
+  if (.not. allocated(aspd_ws)) then
+    allocate ( aspd_ws(1:n_solpts) )
+    !$ACC ENTER DATA CREATE(aspd_ws)
+  else if (size(aspd_ws,1) < n_solpts) then
+    !$ACC EXIT DATA DELETE(aspd_ws)
+    deallocate ( aspd_ws )
+    allocate ( aspd_ws(1:n_solpts) )
+    !$ACC ENTER DATA CREATE(aspd_ws)
+  end if
   !
   call moving_ref_frame%get_rotation(x_r,y_r,z_r)
   !
   if (ncs > 0) then
-    !$ACC PARALLEL LOOP PRESENT(usp,gpsp,aspd)
+    !$ACC PARALLEL LOOP PRESENT(usp,gpsp,aspd_ws)
     do n = 1,n_solpts
       !
       rho_inv = one/usp(n,nec)
       pres = gpsp(n,npres)
       gamm = gpsp(n,ngamm)
       !
-      aspd(n) = sqrt( max( gamm*pres*rho_inv , rndoff ) )
+      aspd_ws(n) = sqrt( max( gamm*pres*rho_inv , rndoff ) )
       !
     end do
   else
-    !$ACC PARALLEL LOOP PRESENT(usp,gpsp,aspd)
+    !$ACC PARALLEL LOOP PRESENT(usp,gpsp,aspd_ws)
     do n = 1,n_solpts
       !
       rho_inv = one/usp(n,nec)
       pres = gpsp(n,npres)
       !
-      aspd(n) = sqrt( max( gam*pres*rho_inv , rndoff ) )
+      aspd_ws(n) = sqrt( max( gam*pres*rho_inv , rndoff ) )
       !
     end do
   end if
@@ -1069,7 +1142,7 @@ continue
   if (nr == 3) then ! this should also work for ncs > 0
     !
     !$ACC PARALLEL LOOP REDUCTION(min:dtmin) &
-    !$ACC&              PRESENT(usp,aspd,time_metrics,dt_sp,xyz)
+    !$ACC&              PRESENT(usp,aspd_ws,time_metrics,dt_sp,xyz)
     do n = 1,n_solpts
       !
       x = xyz(1,n)
@@ -1087,7 +1160,7 @@ continue
       vely = usp(n,nmy)*rho_inv - (z_r*x - x_r*z)
       velz = usp(n,nmz)*rho_inv - (x_r*y - y_r*x)
       !
-      dtc = dx*abs(velx) + dy*abs(vely) + dz*abs(velz) + da*aspd(n)
+      dtc = dx*abs(velx) + dy*abs(vely) + dz*abs(velz) + da*aspd_ws(n)
       !
       dtpt = current_CFL/dtc
       !
@@ -1100,7 +1173,7 @@ continue
   else if (nr == 2) then ! this should also work for ncs > 0
     !
     !$ACC PARALLEL LOOP REDUCTION(min:dtmin) &
-    !$ACC&              PRESENT(usp,aspd,time_metrics,dt_sp)
+    !$ACC&              PRESENT(usp,aspd_ws,time_metrics,dt_sp)
     do n = 1,n_solpts
       !
       dx = time_metrics(1,n)
@@ -1112,7 +1185,7 @@ continue
       velx = usp(n,nmx)*rho_inv
       vely = usp(n,nmy)*rho_inv
       !
-      dtc = dx*abs(velx) + dy*abs(vely) + da*aspd(n)
+      dtc = dx*abs(velx) + dy*abs(vely) + da*aspd_ws(n)
       !
       dtpt = current_CFL/dtc
       !
@@ -1125,13 +1198,13 @@ continue
   else
     !
     !$ACC PARALLEL LOOP REDUCTION(min:dtmin) &
-    !$ACC&              PRESENT(usp,aspd,time_metrics,dt_sp)
+    !$ACC&              PRESENT(usp,aspd_ws,time_metrics,dt_sp)
     do n = 1,n_solpts
       !
       dx = time_metrics(1,n)
       da = time_metrics(2,n)
       !
-      dtc = dx*abs(usp(n,nmx))/usp(n,nec) + da*aspd(n)
+      dtc = dx*abs(usp(n,nmx))/usp(n,nec) + da*aspd_ws(n)
       !
       dtpt = current_CFL/dtc
       !
@@ -1142,9 +1215,6 @@ continue
     end do
     !
   end if
-  !
-  !$ACC END DATA
-  deallocate ( aspd )
   !
   ! Get the minimum timestep across all processors
   !
@@ -1189,9 +1259,6 @@ subroutine get_point_local_timestep(dtmin,dt_sp)
   real(wp) :: rho_inv,pres,gamm
   real(wp) :: x,y,z,x_r,y_r,z_r
   !
-  !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: aspd(:)
-  !
   !.. Local Parameters ..
   character(len=*), parameter :: pname = "get_point_local_timestep"
   !
@@ -1202,30 +1269,37 @@ continue
   !
   call debug_timer(entering_procedure,pname)
   !
-  allocate ( aspd(1:n_solpts) )
-  !$ACC DATA CREATE(aspd)
+  if (.not. allocated(aspd_ws)) then
+    allocate ( aspd_ws(1:n_solpts) )
+    !$ACC ENTER DATA CREATE(aspd_ws)
+  else if (size(aspd_ws,1) < n_solpts) then
+    !$ACC EXIT DATA DELETE(aspd_ws)
+    deallocate ( aspd_ws )
+    allocate ( aspd_ws(1:n_solpts) )
+    !$ACC ENTER DATA CREATE(aspd_ws)
+  end if
   !
   call moving_ref_frame%get_rotation(x_r,y_r,z_r)
   !
   if (ncs > 0) then
-    !$ACC PARALLEL LOOP PRESENT(usp,gpsp,aspd)
+    !$ACC PARALLEL LOOP PRESENT(usp,gpsp,aspd_ws)
     do n = 1,n_solpts
       !
       rho_inv = one/usp(n,nec)
       pres = gpsp(n,npres)
       gamm = gpsp(n,ngamm)
       !
-      aspd(n) = sqrt( max( gamm*pres*rho_inv , rndoff ) )
+      aspd_ws(n) = sqrt( max( gamm*pres*rho_inv , rndoff ) )
       !
     end do
   else
-    !$ACC PARALLEL LOOP PRESENT(usp,gpsp,aspd)
+    !$ACC PARALLEL LOOP PRESENT(usp,gpsp,aspd_ws)
     do n = 1,n_solpts
       !
       rho_inv = one/usp(n,nec)
       pres = gpsp(n,npres)
       !
-      aspd(n) = sqrt( max( gam*pres*rho_inv , rndoff ) )
+      aspd_ws(n) = sqrt( max( gam*pres*rho_inv , rndoff ) )
       !
     end do
   end if
@@ -1237,7 +1311,7 @@ continue
   if (nr == 3) then ! this should also work for ncs > 0
     !
     !$ACC PARALLEL LOOP REDUCTION(min:dtmin) &
-    !$ACC&              PRESENT(usp,aspd,time_metrics,dt_sp,xyz)
+    !$ACC&              PRESENT(usp,aspd_ws,time_metrics,dt_sp,xyz)
     do n = 1,n_solpts
       !
       x = xyz(1,n)
@@ -1255,7 +1329,7 @@ continue
       vely = usp(n,nmy)*rho_inv - (z_r*x - x_r*z)
       velz = usp(n,nmz)*rho_inv - (x_r*y - y_r*x)
       !
-      dtc = dx*abs(velx) + dy*abs(vely) + dz*abs(velz) + da*aspd(n)
+      dtc = dx*abs(velx) + dy*abs(vely) + dz*abs(velz) + da*aspd_ws(n)
       !
       dtpt = current_CFL/dtc
       !
@@ -1268,7 +1342,7 @@ continue
   else if (nr == 2) then ! this should also work for ncs > 0
     !
     !$ACC PARALLEL LOOP REDUCTION(min:dtmin) &
-    !$ACC&              PRESENT(usp,aspd,time_metrics,dt_sp)
+    !$ACC&              PRESENT(usp,aspd_ws,time_metrics,dt_sp)
     do n = 1,n_solpts
       !
       dx = time_metrics(1,n)
@@ -1280,7 +1354,7 @@ continue
       velx = usp(n,nmx)*rho_inv
       vely = usp(n,nmy)*rho_inv
       !
-      dtc = dx*abs(velx) + dy*abs(vely) + da*aspd(n)
+      dtc = dx*abs(velx) + dy*abs(vely) + da*aspd_ws(n)
       !
       dtpt = current_CFL/dtc
       !
@@ -1293,13 +1367,13 @@ continue
   else
     !
     !$ACC PARALLEL LOOP REDUCTION(min:dtmin) &
-    !$ACC&              PRESENT(usp,aspd,time_metrics,dt_sp)
+    !$ACC&              PRESENT(usp,aspd_ws,time_metrics,dt_sp)
     do n = 1,n_solpts
       !
       dx = time_metrics(1,n)
       da = time_metrics(2,n)
       !
-      dtc = dx*abs(usp(n,nmx))/usp(n,nec) + da*aspd(n)
+      dtc = dx*abs(usp(n,nmx))/usp(n,nec) + da*aspd_ws(n)
       !
       dtpt = current_CFL/dtc
       !
@@ -1310,9 +1384,6 @@ continue
     end do
     !
   end if
-  !
-  !$ACC END DATA
-  deallocate ( aspd )
   !
   ! Get the minimum timestep across all processors
   !
