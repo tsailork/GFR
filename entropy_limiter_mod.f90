@@ -11,22 +11,27 @@
 !     6 - Additional positivity limiter for good luck
 !
 !  >> Input Options:
-!     1 - use_entropy_limiter = T/F
+!     1 - entropy_limiter%Option = 0 (Off) / 1 (Flat) / 2 (ScaledFilter)
+!         >> ScaledFilter uses Limiter_Filter_Option (auto-falls back to Flat
+!            if Limiter_Filter_Option == 0)
 !
-!     2 - entropy_limiter%Option = 0 (scale to average) / 1 (Dynamic filter)
-!         >> Need to have limiter filter set (i.e. LIMITER_FILTER_OPTION...)
-!
-!     3 - entropy_limiter%Interpolant = 0-4
+!     2 - entropy_limiter%Interpolant = 0-4
 !         >> How damping ratio is calculated, probably doesn't matter, use 0
 !
-!     4 - entropy_limiter%Tolerance = [real(wp)]
+!     3 - entropy_limiter%Tolerance = [real(wp)]
 !         >> Relax the entropy limit to lower dissipation
 !
-!     5 - entropy_limiter%Check_Faces = T/F
+!     4 - entropy_limiter%Check_Faces = T/F
 !         >> Whether to include face points in damping ratio calculation
 !
-!     6 - entropy_limiter%Check_Nodes  = T/F  !!! NOT IMPLEMENTED > sim. to faces
-!     7 - entropy_limiter%Check_Global = T/F  !!! NOT IMPLEMENTED > global min
+!     5 - entropy_limiter%Check_Nodes = T/F
+!         >> Whether to include cell node points (via interp_cv_to_nodepts)
+!
+!     6 - entropy_limiter%Check_Global = T/F  !!! NOT IMPLEMENTED > global min
+!
+!     7 - entropy_limiter%Jump_Gating = T/F, Jump_Tol = [real(wp)]
+!         >> Skip smooth cells where all interior face pressure jumps are
+!            below Jump_Tol
 !
 !  << Output:  output_marker_variables = T
 !     - outputs entropy limiter filter strength per stage
@@ -59,12 +64,18 @@ module entropy_limiter_mod
   public :: update_parallel_entropy_bounds
   public :: calculate_entropy_bounds
   !
+  !.. Private Procedures ..
+  private :: compute_entropy_badness
+  private :: compute_scaled_filter_strength
+  private :: cell_has_pressure_jump
+  private :: recover_filtered_positivity
+  private :: calculate_entropy_1p
+  !
 contains
 !
-! \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\ !
-! //////////////////////////////////////////////////////////////////////////// !
-! //////////////////////////////////////////////////////////////////////////// !
-! \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\ !
+!###############################################################################
+!###############################################################################
+!###############################################################################
 !
 subroutine perform_entropy_limiting(nst)
   !> Carries out a limiting procedure based on a local minimum entropy
@@ -73,47 +84,44 @@ subroutine perform_entropy_limiting(nst)
   !> Dzanic, Trojak, Witherden stuff n things
   !
   !.. Use Statements ..
-  use geomvar_mod,  only : ncell,cell,face,n_solpts
-  use ovar,         only : rhoref, aref
+  use geomvar_mod,  only : ncell,cell,face,n_solpts,n_flxpts,n_bnd_flxpts
+  use ovar,         only : rhoref, aref, gam, positivity, Limiter_Filter_Option
   use flux_mod,     only : interp_cv_to_flxpts
+  use mlp_mod,      only : interp_cv_to_nodepts
   use cell_ave_mod, only : allocate_cell_ave, deallocate_cell_ave, &
                            compute_cell_ave_sol, cell_ave_sol, cell_ave_gp
-  use limiters_mod,   only : apply_filter_limiter_to_usp
+  use limiters_mod, only : apply_filter_limiter_to_usp
   use flowvar_mod,  only : scaled_marker, get_marker_index, nmarker
   use flowvar_mod,  only : usp,gpsp,faceusp,facegpsp
   use flowvar_mod,  only : entropy_limiter_strength
-  use thermo_mod,   only : update_thermo_properties 
-  use transport_mod,only : update_transport_properties
-  use eqn_idx_mod,  only : ngamm,nmx,nmy,nec,nee,ncr
-  use ovar,         only : gam, positivity
+  use thermo_mod,   only : update_thermo_properties, update_mixture_density
+  use eqn_idx_mod,  only : ngamm
   !
   !.. Arguments ..
   integer,     intent(in)    :: nst
   !
   !.. Local Parameters ..
   character(len=*), parameter :: pname = "perform_entropy_limiting"
+  integer,          parameter :: maxNP = 8  ! Max node points per cell
   !
   !.. Local Scalars ..
-  integer       :: n,n1,n2,eq,ic,midx,ics,nn,imarker
+  integer       :: n,n0,n1,n2,ic,midx,nn,imarker,num_cell_nodes
   integer       :: nf,sf,f1,f2,ncf,nfp
-  real(wp)      :: fil_ave_jump, sol_ave_jump
-  real(wp)      :: s_ave, s_delta, denom
-  real(wp)      :: rrat = one
-  real(wp)      :: badness, point_entropy, filter_strength
-  real(wp)      :: var_jump, bad_variable, badsp, sbeef
-  real(wp)      :: entropy_filtered, fssp
-  logical(lk)   :: bad_density, bad_pressure, bad_entropy, filter_type
-  logical(lk)   :: bad_densisp
+  real(wp)      :: badness, filter_strength, fssp
+  real(wp)      :: g_pt, node_entropy, dens_lim, u_lim
+  logical(lk)   :: bad_entropy, any_bad_cell
   !
   integer :: entropy_filter_type,ierr
   !
   !.. Local Arrays ..
   logical(ldk), allocatable :: bad_cell(:), troubled_cell(:)
-  real(wp), allocatable     :: usp_filtered(:,:), gp_filtered(:) &
-                              ,ufp_filtered(:,:,:), ufp_temp(:,:,:)
+  real(wp), allocatable     :: usp_filtered(:,:), usp_temp(:,:), gp_filtered(:)
+  real(wp), allocatable     :: ufp_filtered(:,:,:), ufp_temp(:,:,:)
+  real(wp)                  :: cell_nodeusp(1:maxNP,1:nq)
+  real(wp)                  :: cell_nodegpsp(1:maxNP,1:ng)
+  real(wp)                  :: cell_nodeusp_filt(1:maxNP,1:nq)
   !
-  !
-continue!
+continue
   !
   entropy_filter_type = entropy_limiter%Option
   !
@@ -121,9 +129,16 @@ continue!
   ! anything if entropy limiting is not turned on.
   if (entropy_filter_type == ENTLIM_OPT__OFF) return
   !
+  ! Auto-fallback to Flat Zhang-Shu scaling if ScaledFilter was requested
+  ! without an active modal limiter filter.
+  if (entropy_filter_type == ENTLIM_OPT__ScaledFilter .and. &
+      Limiter_Filter_Option == 0) then
+    entropy_filter_type = ENTLIM_OPT__Flat
+  end if
+  !
   call debug_timer(entering_procedure,pname)
   !
-  ! Allocate the array storing the amount of limitng occuring
+  ! Allocate the array storing the amount of limiting occurring
   !
   if (.not. allocated(entropy_limiter_strength)) then
     allocate ( entropy_limiter_strength(1:ncell,1:nmarker) , source=zero , &
@@ -133,12 +148,10 @@ continue!
     !$ACC UPDATE DEVICE(entropy_limiter_strength)
   end if
   imarker = get_marker_index(nst)
-  !
-  midx = get_marker_index(nst)
+  midx    = imarker
+  entropy_limiter_strength(:,imarker) = zero
   !
   bad_cell = init_array(ncell,fals) ! F2003 AUTO-REALLOC
-  !
-  !
   !
   !>>  Make sure needed arrays are allocated
   !
@@ -156,82 +169,168 @@ continue!
   !
   if (positivity%Option == POSLIM_OPT__OFF) then
     ! If we are not using the positivity preservation limiter,
-    ! we need to compute the cell average solution
-    ! NOTE: This also updates cell_ave_gp
-    call compute_cell_ave_sol()
+    ! refresh thermo at solution points and faces first.
+    call update_thermo_properties(1,n_solpts,usp,gpsp, &
+                                  loc="cell",caller_name=pname)
+    if (entropy_limiter%Check_Faces .or. entropy_limiter%Jump_Gating) then
+      call interp_cv_to_flxpts(999,nst,cv_only=true)
+      call update_thermo_properties(1,n_flxpts, &
+                                    faceusp(:,:,1),facegpsp(:,:,1), &
+                                    loc="face",caller_name=pname)
+      if (n_flxpts > n_bnd_flxpts) then
+        call update_thermo_properties(n_bnd_flxpts+1,n_flxpts, &
+                                      faceusp(:,:,2),facegpsp(:,:,2), &
+                                      loc="face",caller_name=pname)
+      end if
+    end if
   end if
+  !
+  ! Always compute cell average solution and gas properties because
+  ! positivity_preserving_limiter deallocates cell_ave_sol before returning.
+  call compute_cell_ave_sol()
   !
   ! > Get entropy at every solpt and facepoint
   ! entropycalculation
   ! SETH : MAKE A SUBROUTINE TO COMPUTE ENTROPY OVER A LOOP OF POINTS
-  entropy_sp(1:n_solpts)= (gpsp(1:n_solpts,npres)*&
-                          (usp(1:n_solpts,nec)**(-gpsp(1:n_solpts,ngamm))))
+  if (ncs == 0) then
+    entropy_sp(1:n_solpts) = gpsp(1:n_solpts,npres) * &
+                             (usp(1:n_solpts,nec)**(-gam))
+  else
+    entropy_sp(1:n_solpts) = gpsp(1:n_solpts,npres) * &
+                             (usp(1:n_solpts,nec)**(-gpsp(1:n_solpts,ngamm)))
+  end if
   !
   if (entropy_limiter%Check_Faces) then
     !SETH: CHANGE THIS TO JUST DO ONE BIG LOOP OVER ALL FACE POINTS
     !      INSTEAD OF OVER CELLS AND THEN OVER FACE POINTS OF EACH CELL
     do ic = 1,ncell
-    do ncf = 1,size(cell(ic)%face)
-      nf  = cell(ic)%face(ncf)%idx  ! index of the current face
-      sf  = cell(ic)%face(ncf)%side ! side of face that cell nc is on
-      f1  = face(nf)%beg_fp
-      f2  = face(nf)%end_fp
-      ! over the face points
-      entropy_fp(f1:f2)= (facegpsp(f1:f2,npres,sf)*&
-                            (faceusp(f1:f2,nec,sf)**(-facegpsp(f1:f2,ngamm,sf))))
-    end do
+      do ncf = 1,size(cell(ic)%face)
+        nf  = cell(ic)%face(ncf)%idx  ! index of the current face
+        sf  = cell(ic)%face(ncf)%side ! side of face that cell nc is on
+        f1  = face(nf)%beg_fp
+        f2  = face(nf)%end_fp
+        ! over the face points
+        if (ncs == 0) then
+          entropy_fp(f1:f2) = facegpsp(f1:f2,npres,sf) * &
+                              (faceusp(f1:f2,nec,sf)**(-gam))
+        else
+          entropy_fp(f1:f2) = facegpsp(f1:f2,npres,sf) * &
+                              (faceusp(f1:f2,nec,sf)**(-facegpsp(f1:f2,ngamm,sf)))
+        end if
+      end do
     end do
   end if
-  !
   !
   ! -----------------------------------
   ! >>> LOOP TO CHECK FOR BAD CELLS <<<
   ! -----------------------------------
+  any_bad_cell = fals
   cellloop : do ic = 1,ncell
+    !
+    ! Optional pressure-jump gating: skip smooth cells where all interior
+    ! (and MPI partition) face pressure jumps are below Jump_Tol
+    if (entropy_limiter%Jump_Gating) then
+      if (.not. cell_has_pressure_jump(ic, entropy_limiter%Jump_Tol)) then
+        cycle cellloop
+      end if
+    end if
+    !
     n1 = cell(ic)%beg_sp ! beginning solution point index for this cell
     n2 = cell(ic)%end_sp ! ending    solution point index for this cell
     !
     do n = n1,n2
       !
-      bad_entropy = entropy_sp(n)    < entropy_minimum(ic)
+      bad_entropy = entropy_sp(n) < entropy_minimum(ic)
       !
       ! Skip rest of cell if we know it needs limiting
       if (bad_entropy) then
         bad_cell(ic) = true
+        any_bad_cell = true
         cycle cellloop
       end if
     end do
     !
     if (entropy_limiter%Check_Faces) then
-    do ncf = 1,size(cell(ic)%face)
-      nf  = cell(ic)%face(ncf)%idx  ! index of the current face
-      sf  = cell(ic)%face(ncf)%side ! side of face that cell nc is on
-      f1  = face(nf)%beg_fp
-      f2  = face(nf)%end_fp
-      ! over the face points
-      ! SETH: PROBABLY DONT NEED THE "bad_entropy .or." PART SINCE WE ARE
-      !       CYCLING TO THE NEW CELL AS SOON AS BAD_ENTROPY IS TRUE.
-      bad_entropy = bad_entropy .or. ANY(entropy_fp(f1:f2) < entropy_minimum(ic))
-      !
-      ! Skip rest of cell if we know it needs limiting
-      if (bad_entropy) then
-        bad_cell(ic) = true
-        cycle cellloop
+      do ncf = 1,size(cell(ic)%face)
+        nf  = cell(ic)%face(ncf)%idx  ! index of the current face
+        sf  = cell(ic)%face(ncf)%side ! side of face that cell nc is on
+        f1  = face(nf)%beg_fp
+        f2  = face(nf)%end_fp
+        ! over the face points
+        ! SETH: PROBABLY DONT NEED THE "bad_entropy .or." PART SINCE WE ARE
+        !       CYCLING TO THE NEW CELL AS SOON AS BAD_ENTROPY IS TRUE.
+        bad_entropy = any(entropy_fp(f1:f2) < entropy_minimum(ic))
+        !
+        ! Skip rest of cell if we know it needs limiting
+        if (bad_entropy) then
+          bad_cell(ic) = true
+          any_bad_cell = true
+          cycle cellloop
+        end if
+      end do
+    end if
+    !
+    if (entropy_limiter%Check_Nodes) then
+      num_cell_nodes = size(cell(ic)%node)
+      n0 = cell(ic)%beg_sp - 1
+      call interp_cv_to_nodepts(cell(ic), n0, usp, cell_nodeusp)
+      if (ncs > 0) then
+        call update_mixture_density(1, num_cell_nodes, cell_nodeusp)
       end if
-    end do
+      do nn = 1,num_cell_nodes
+        if (cell_nodeusp(nn,nec) <= zero) then
+          bad_cell(ic) = true
+          any_bad_cell = true
+          cycle cellloop
+        end if
+      end do
+      call update_thermo_properties(1, num_cell_nodes, &
+                                    cell_nodeusp, cell_nodegpsp, &
+                                    loc='node', caller_name=pname)
+      do nn = 1,num_cell_nodes
+        if (cell_nodegpsp(nn,npres) <= zero) then
+          bad_cell(ic) = true
+          any_bad_cell = true
+          cycle cellloop
+        end if
+        if (ncs == 0) then
+          g_pt = gam
+        else
+          g_pt = cell_nodegpsp(nn,ngamm)
+        end if
+        node_entropy = cell_nodegpsp(nn,npres) * (cell_nodeusp(nn,nec)**(-g_pt))
+        if (node_entropy < entropy_minimum(ic)) then
+          bad_cell(ic) = true
+          any_bad_cell = true
+          cycle cellloop
+        end if
+      end do
     end if
     !
   end do cellloop
   !
+  ! Early exit if no cells require entropy limiting
+  if (.not. any_bad_cell) then
+    call deallocate_cell_ave()
+    if (allocated(cell_ave_entropy)) deallocate(cell_ave_entropy)
+    if (allocated(bad_cell)) deallocate(bad_cell)
+    call debug_timer(leaving_procedure,pname)
+    return
+  end if
   !
   ! ---------------------------------
   ! >>> GET CELL AVERAGED ENTROPY <<<
   ! ---------------------------------
-  do ic=1,ncell
+  do ic = 1,ncell
     if (.not. bad_cell(ic)) cycle
-      ! entropycalculation
-      cell_ave_entropy(ic) = (cell_ave_gp(ic,npres)*(cell_ave_sol(ic,nec)**(-cell_ave_gp(ic,ngamm))))
-      !
+    ! entropycalculation
+    if (ncs == 0) then
+      g_pt = gam
+    else
+      g_pt = cell_ave_gp(ic,ngamm)
+    end if
+    cell_ave_entropy(ic) = cell_ave_gp(ic,npres) * &
+                           (cell_ave_sol(ic,nec)**(-g_pt))
   end do
   !
   ! -------------------------------
@@ -239,13 +338,12 @@ continue!
   ! -------------------------------
   if (entropy_filter_type == ENTLIM_OPT__ScaledFilter) then
     !
-    ! Compute the reference filtered solution if using it
-    usp_filtered = usp            ! F2003 Auto-Reallocation
-    troubled_cell = bad_cell      ! F2003 Auto
+    ! Compute the reference modal-filtered solution in bad cells
+    usp_filtered  = usp       ! F2003 Auto-Reallocation
+    troubled_cell = bad_cell  ! F2003 Auto-Reallocation
     !
-    allocate(gp_filtered(1:nq), source=zero)
+    allocate(gp_filtered(1:ng), source=zero)
     !
-    ! get filtered solution in bad cells
     scaled_marker(:,midx) = one
     call apply_filter_limiter_to_usp(troubled_cell,usp_filtered)
     scaled_marker(:,midx) = zero
@@ -254,26 +352,50 @@ continue!
       !
       !SETH: SHOULD PROBABLY ADD USP AND FACEUSP AS INPUTS TO
       !      INTERP_CV_TO_FLXPTS TO PREVENT HAVING TO SWAP ARRAYS LIKE THIS.
-      ufp_filtered = faceusp        ! F2003 Auto-Reallocation
-      ufp_temp     = faceusp        ! F2003 Auto-Reallocation
+      usp_temp = usp      ! F2003 Auto-Reallocation
+      ufp_temp = faceusp  ! F2003 Auto-Reallocation
       ! Get facepoints from filtered solution
+      usp = usp_filtered
       call interp_cv_to_flxpts(999,nst,cv_only=true)
       !
       ufp_filtered = faceusp
       faceusp      = ufp_temp
+      usp          = usp_temp
       !
     end if
     !
+    ! Stage 1 of 2-stage positivity-guarded homotopy:
+    ! Verify modal-filtered state positivity (density, species, internal energy)
+    ! and recover positivity along u_filt -> u_ave if violated.
+    dens_lim = max(eps12, positivity%Density_Limit / rhoref)
+    u_lim    = max(eps12, positivity%Pressure_Limit / (rhoref*aref*aref))
+    !
+    do ic = 1,ncell
+      if (.not. bad_cell(ic)) cycle
+      n1 = cell(ic)%beg_sp
+      n2 = cell(ic)%end_sp
+      if (entropy_limiter%Check_Faces) then
+        call recover_filtered_positivity(ic, n1, n2, true, &
+                                         entropy_limiter%Check_Nodes, &
+                                         cell_ave_sol(ic,1:nq), &
+                                         usp_filtered, dens_lim, u_lim, &
+                                         ufp_filt=ufp_filtered)
+      else
+        call recover_filtered_positivity(ic, n1, n2, fals, &
+                                         entropy_limiter%Check_Nodes, &
+                                         cell_ave_sol(ic,1:nq), &
+                                         usp_filtered, dens_lim, u_lim)
+      end if
+    end do
+    !
   end if
-  !
   !
   ! -------------------------------
   ! >>> LOOP TO LIMIT BAD CELLS <<<
   ! -------------------------------
   cells_of_grid: &
   do ic = 1,ncell
-    if (.not.  bad_cell(ic)) cycle
-    bad_cell(ic) = fals
+    if (.not. bad_cell(ic)) cycle
     !
     n1 = cell(ic)%beg_sp ! beginning solution point index for this cell
     n2 = cell(ic)%end_sp ! ending    solution point index for this cell
@@ -287,7 +409,6 @@ continue!
       filter_strength = one    ! weakest = no damping of H-O modes
     end if
     !
-    !
     ! -------------------------------------------------------------------------
     ! >>>           Find filter strength for solution points                <<<
     ! -------------------------------------------------------------------------
@@ -295,106 +416,35 @@ continue!
     points_of_cell_loop: &
     do n = n1,n2
       !
-      sol_ave_jump = eps8
-      bad_variable = 1
-      badness = one
-      !
       bad_entropy = entropy_sp(n) < entropy_minimum(ic)
       !
       if (.not. bad_entropy) then
         cycle  ! cell is bad but not this particular point
       end if
       !
-      ! ------------------------------------------------
-      ! >>> Calculate Damping Ratio (BADNESS) NEEDED <<<
-      ! ------------------------------------------------
-      !
-      ! >>> Entropy <<<
-      if (bad_entropy) then
-        !
-        s_ave    = cell_ave_entropy(ic)
-        var_jump = s_ave - entropy_sp(n)
-        !
-        !
-        select case (entropy_limiter%Interpolant)
-          case (ENTLIM_FUN__Linear)
-            ! standard linear interpolant
-            s_delta  = (s_ave - entropy_minimum(ic))
-            badsp = s_delta/(entropy_sp(n)-entropy_minimum(ic))
-            !
-          case (ENTLIM_FUN__DensityWeighted)
-            ! Density weighted interpolant
-            s_delta  = cell_ave_sol(ic,nec)*(s_ave - entropy_minimum(ic))
-            badsp = s_delta/(s_delta-usp(n,nec)*(entropy_sp(n)-entropy_minimum(ic)))
-            !
-          case (ENTLIM_FUN__LogScaled)
-            ! Totally obvious formula which adds some extra concavity to the interpolant fxn 
-            !     NOTE: these equations probably merit some kind of explanation either here or in docs
-            s_delta  = log(s_ave/entropy_minimum(ic))
-            badsp = s_delta/(log(s_ave/entropy_sp(n)))
-            !
-          case (ENTLIM_FUN__LogScaledPade)
-            ! Pade approx
-            s_delta =          (s_ave - entropy_minimum(ic)) / max(eps12, s_ave - entropy_sp(n))
-            badsp   = s_delta *(s_ave + entropy_sp(n))        / (s_ave + entropy_minimum(ic)) 
-            badsp = min(max(badsp,zero),one)
-            !
-          case default ! (ENTLIM_FUN__LinearLvIhme)
-            ! entropy bounded dg scheme for euler eqns - Lv, Ihme - plus some algebra
-            s_delta =          (entropy_sp(n) - entropy_minimum(ic))
-            rrat    = (cell_ave_sol(ic,nec) / usp(n,nec))**gpsp(n,ngamm)
-            denom   = (s_delta - rrat*(s_ave-entropy_minimum(ic)))
-            denom   = denom + sign(eps12, denom)
-            badsp = s_delta / denom 
-            !
-        end select
-        !
-        badness = min(max(badsp,zero),one)
-        !
+      if (ncs == 0) then
+        g_pt = gam
+      else
+        g_pt = gpsp(n,ngamm)
       end if
       !
+      badness = compute_entropy_badness(entropy_sp(n), usp(n,nec), g_pt, &
+                                        cell_ave_entropy(ic), &
+                                        cell_ave_sol(ic,nec), &
+                                        entropy_minimum(ic), &
+                                        entropy_limiter%Interpolant)
       !
-      ! ----------------------------------------------------
-      ! >>> CALCULATE FILTER STRENGTH FROM DAMPING RATIO <<<
-      ! ----------------------------------------------------
-      ! > Now we have the badness of the point and it's delta 
-      !     from the solution average. Need to translate that from the
-      !     Zhang & Shu theta (badness), to a filter strength
       if (entropy_filter_type == ENTLIM_OPT__Flat) then
-        ! If we're doing scaling that is equiv to zhang and shu
-        filter_strength = min(filter_strength,badness)
-        !
+        ! If we're doing scaling that is equiv to Zhang and Shu
+        filter_strength = min(filter_strength, badness)
       else if (entropy_filter_type == ENTLIM_OPT__ScaledFilter) then
-        !
-        sol_ave_jump = entropy_sp(n) - cell_ave_entropy(ic)
-        !
-        ! Need to get the jumps between the filtered solution and cell average
-        call update_thermo_properties(usp_filtered(n,:), gp_filtered, pname) 
-        call calculate_entropy_1p(usp_filtered(n,:), gp_filtered, entropy_filtered)
-        fil_ave_jump = entropy_filtered - cell_ave_entropy(ic)
-        
-        ! Now to calculate filter strength needed to filter the solution
-        denom = (sol_ave_jump - fil_ave_jump)
-        denom = denom + sign(eps12, denom)
-        fssp = (one-badness)*sol_ave_jump / denom 
-        !
-        !
-        ! If the filter strength is outside of bounds, use 2nd interpolation
-        !   betweena filter and cell average
-        if (fssp > one) then
-          denom = fil_ave_jump
-          denom = (sol_ave_jump - fil_ave_jump)
-          denom = denom + sign(eps12, denom)
-          fssp = (two*fil_ave_jump - badness*sol_ave_jump ) / denom
-        end if
-        !
-        ! filter strength should be between zero and two
-        ! fssp = max(fssp, zero)
-        filter_strength = max(fssp,  filter_strength)
-        !
-      end if ! scaled filter
+        fssp = compute_scaled_filter_strength(entropy_sp(n), badness, &
+                                              cell_ave_entropy(ic), &
+                                              usp_filtered(n,1:nq), &
+                                              gp_filtered, pname)
+        filter_strength = max(fssp, filter_strength)
+      end if
       !
-      !!
     end do points_of_cell_loop
     !
     ! -------------------------------------------------------------------------
@@ -402,122 +452,109 @@ continue!
     ! -------------------------------------------------------------------------
     !
     if (entropy_limiter%Check_Faces) then
-    points_of_cell_face_loop: &
-    do ncf = 1,size(cell(ic)%face)
-      nf  = cell(ic)%face(ncf)%idx  ! index of the current face
-      sf  = cell(ic)%face(ncf)%side ! side of face that cell nc is on
-      f1  = face(nf)%beg_fp
-      f2  = face(nf)%end_fp
-      do nfp = f1,f2
-        !
-        sol_ave_jump = eps8
-        bad_variable = 1
-        badness = one
-        !
-        bad_entropy = entropy_fp(nfp) < entropy_minimum(ic)
-        !
-        if (.not. bad_entropy) then
-          cycle  ! cell is bad but not this particular point
-        end if
-        !
-        ! ------------------------------------------------
-        ! >>> Calculate Damping Ratio (BADNESS) NEEDED <<<
-        ! ------------------------------------------------
-        !
-        ! >>> Entropy <<<
-        !
-        s_ave    = cell_ave_entropy(ic)
-        var_jump = s_ave - entropy_fp(nfp)
-        !
-        !
-        select case (entropy_limiter%Interpolant)
-          case (ENTLIM_FUN__Linear)
-            ! standard linear interpolant
-            s_delta  = (s_ave - entropy_minimum(ic))
-            badsp = s_delta/(entropy_fp(nfp)-entropy_minimum(ic))
-            !
-          case (ENTLIM_FUN__DensityWeighted)
-            ! Density weighted interpolant
-            s_delta  = cell_ave_sol(ic,nec)*(s_ave - entropy_minimum(ic))
-            badsp = s_delta/(s_delta-faceusp(nfp,nec,sf)*(entropy_fp(nfp)-entropy_minimum(ic)))
-            !
-          case (ENTLIM_FUN__LogScaled)
-            ! Totally obvious formula which adds some extra concavity to the interpolant fxn 
-            !     NOTE: these equations probably merit some kind of explanation either here or in docs
-            s_delta  = log(s_ave/entropy_minimum(ic))
-            ! SETH: ADD PROTECTION ON LOG IN DENOMINATOR
-            badsp = s_delta/(log(s_ave/entropy_fp(nfp)))
-            !
-          case (ENTLIM_FUN__LogScaledPade)
-            ! Pade approx (log scaled using an approximation for the log function)
-            s_delta =          (s_ave - entropy_minimum(ic)) / max(eps12, s_ave - entropy_fp(nfp))
-            badsp   = s_delta *(s_ave + entropy_fp(nfp))        / (s_ave + entropy_minimum(ic)) 
-            badsp = min(max(badsp,zero),one)
-            !
-          case default ! (ENTLIM_FUN__LinearLvIhme)
-            ! entropy bounded dg scheme for euler eqns - Lv, Ihme - plus some algebra
-            ! if rrat == 1, it should reproduce ENTLIM_FUN__Linear
-            ! if rrat <  1, it will add more dissipation
-            s_delta =          (entropy_fp(nfp) - entropy_minimum(ic))
-            rrat    = (cell_ave_sol(ic,nec) / faceusp(nfp,nec,sf))**facegpsp(nfp,ngamm,sf)
-            denom   = (s_delta - rrat*(s_ave-entropy_minimum(ic)))
-            denom   = denom + sign(eps12, denom)
-            badsp = s_delta / denom 
-            !
-        end select
-        !
-        badness = min(max(badsp,zero),one)
-        !
-        !
-        !
-        ! ----------------------------------------------------
-        ! >>> CALCULATE FILTER STRENGTH FROM DAMPING RATIO <<<
-        ! ----------------------------------------------------
-        ! > Now we have the badness of the point and it's delta 
-        !     from the solution average. Need to translate that from the
-        !     Zhang & Shu theta (badness), to a filter strength
-        if (entropy_filter_type == ENTLIM_OPT__Flat) then
-          ! If we're doing scaling that is equiv to zhang and shu
-          filter_strength = min(filter_strength,badness)
+      points_of_cell_face_loop: &
+      do ncf = 1,size(cell(ic)%face)
+        nf  = cell(ic)%face(ncf)%idx  ! index of the current face
+        sf  = cell(ic)%face(ncf)%side ! side of face that cell nc is on
+        f1  = face(nf)%beg_fp
+        f2  = face(nf)%end_fp
+        do nfp = f1,f2
           !
-        else if (entropy_filter_type == ENTLIM_OPT__ScaledFilter) then
+          bad_entropy = entropy_fp(nfp) < entropy_minimum(ic)
           !
-          sol_ave_jump = entropy_fp(nfp) - cell_ave_entropy(ic)
-          !
-          ! Need to get the jumps between the filtered solution and cell average
-          call update_thermo_properties(ufp_filtered(nfp,:,sf), gp_filtered, pname) 
-          call calculate_entropy_1p(ufp_filtered(nfp,:,sf), gp_filtered, entropy_filtered)
-          fil_ave_jump = entropy_filtered - cell_ave_entropy(ic)
-          
-          ! Now to calculate filter strength needed to filter the solution
-          denom = (sol_ave_jump - fil_ave_jump)
-          denom = denom + sign(eps12, denom)
-          fssp = (one-badness)*sol_ave_jump / denom 
-          !
-          !
-          ! If the filter strength is outside of bounds, use 2nd interpolation
-          !   betweena filter and cell average
-          if (fssp > one) then
-            denom = fil_ave_jump
-            denom = (sol_ave_jump - fil_ave_jump)
-            denom = denom + sign(eps12, denom)
-            fssp = (two*fil_ave_jump - badness*sol_ave_jump ) / denom
+          if (.not. bad_entropy) then
+            cycle  ! cell is bad but not this particular point
           end if
           !
-          ! filter strength should be between zero and two
-          ! fssp = max(fssp, zero)
-          filter_strength = max(fssp,  filter_strength)
+          if (ncs == 0) then
+            g_pt = gam
+          else
+            g_pt = facegpsp(nfp,ngamm,sf)
+          end if
           !
-        end if ! scaled filter
-        !
-        !
-      end do
-    end do points_of_cell_face_loop
+          badness = compute_entropy_badness(entropy_fp(nfp), faceusp(nfp,nec,sf), &
+                                            g_pt, cell_ave_entropy(ic), &
+                                            cell_ave_sol(ic,nec), &
+                                            entropy_minimum(ic), &
+                                            entropy_limiter%Interpolant)
+          !
+          if (entropy_filter_type == ENTLIM_OPT__Flat) then
+            filter_strength = min(filter_strength, badness)
+          else if (entropy_filter_type == ENTLIM_OPT__ScaledFilter) then
+            fssp = compute_scaled_filter_strength(entropy_fp(nfp), badness, &
+                                                  cell_ave_entropy(ic), &
+                                                  ufp_filtered(nfp,1:nq,sf), &
+                                                  gp_filtered, pname)
+            filter_strength = max(fssp, filter_strength)
+          end if
+          !
+        end do
+      end do points_of_cell_face_loop
     end if
     !
     ! -------------------------------------------------------------------------
+    ! >>>           Find filter strength for node points                    <<<
     ! -------------------------------------------------------------------------
     !
+    if (entropy_limiter%Check_Nodes) then
+      num_cell_nodes = size(cell(ic)%node)
+      n0 = cell(ic)%beg_sp - 1
+      call interp_cv_to_nodepts(cell(ic), n0, usp, cell_nodeusp)
+      if (ncs > 0) then
+        call update_mixture_density(1, num_cell_nodes, cell_nodeusp)
+      end if
+      if (entropy_filter_type == ENTLIM_OPT__ScaledFilter) then
+        call interp_cv_to_nodepts(cell(ic), n0, usp_filtered, cell_nodeusp_filt)
+        if (ncs > 0) then
+          call update_mixture_density(1, num_cell_nodes, cell_nodeusp_filt)
+        end if
+      end if
+      !
+      points_of_cell_node_loop: &
+      do nn = 1,num_cell_nodes
+        if (cell_nodeusp(nn,nec) <= zero) then
+          if (entropy_filter_type == ENTLIM_OPT__Flat) then
+            filter_strength = zero
+          else
+            filter_strength = two
+          end if
+          exit points_of_cell_node_loop
+        end if
+        call update_thermo_properties(cell_nodeusp(nn,1:nq), &
+                                      cell_nodegpsp(nn,1:ng), pname)
+        if (cell_nodegpsp(nn,npres) <= zero) then
+          if (entropy_filter_type == ENTLIM_OPT__Flat) then
+            filter_strength = zero
+          else
+            filter_strength = two
+          end if
+          exit points_of_cell_node_loop
+        end if
+        if (ncs == 0) then
+          g_pt = gam
+        else
+          g_pt = cell_nodegpsp(nn,ngamm)
+        end if
+        node_entropy = cell_nodegpsp(nn,npres) * (cell_nodeusp(nn,nec)**(-g_pt))
+        if (node_entropy >= entropy_minimum(ic)) cycle
+        !
+        badness = compute_entropy_badness(node_entropy, cell_nodeusp(nn,nec), &
+                                          g_pt, cell_ave_entropy(ic), &
+                                          cell_ave_sol(ic,nec), &
+                                          entropy_minimum(ic), &
+                                          entropy_limiter%Interpolant)
+        !
+        if (entropy_filter_type == ENTLIM_OPT__Flat) then
+          filter_strength = min(filter_strength, badness)
+        else if (entropy_filter_type == ENTLIM_OPT__ScaledFilter) then
+          fssp = compute_scaled_filter_strength(node_entropy, badness, &
+                                                cell_ave_entropy(ic), &
+                                                cell_nodeusp_filt(nn,1:nq), &
+                                                gp_filtered, pname)
+          filter_strength = max(fssp, filter_strength)
+        end if
+      end do points_of_cell_node_loop
+    end if
     !
     ! -------------------------------------------
     ! >>> APPLY FILTER WITH COMPUTED STRENGTH <<<
@@ -526,9 +563,8 @@ continue!
     if (entropy_filter_type == ENTLIM_OPT__Flat) then
       filter_strength = min(max(zero,filter_strength),one)
       !
-      !write(iout,*) "fs: ", filter_strength
-      do n=n1,n2
-        usp(n,:) = filter_strength * (usp(n,:) - cell_ave_sol(ic,:))&
+      do n = n1,n2
+        usp(n,:) = filter_strength * (usp(n,:) - cell_ave_sol(ic,:)) &
                                                + cell_ave_sol(ic,:)
       end do
       !
@@ -538,15 +574,16 @@ continue!
       filter_strength = max(min(two,filter_strength),zero)
       !
       if (filter_strength <= one) then
-        ! 0 < fs < 1
-        do n=n1,n2
-          usp(n,:) = (one-filter_strength)*usp(n,:) + filter_strength*usp_filtered(n,:)
+        ! 0 <= fs <= 1: blend u -> u_safe
+        do n = n1,n2
+          usp(n,:) = (one - filter_strength)*usp(n,:) + &
+                     filter_strength*usp_filtered(n,:)
         end do
-        !
-      else   ! 1 < fs < 2
-        do n=n1,n2
-          usp(n,:) = (two-filter_strength)* & 
-                (usp_filtered(n,:) - cell_ave_sol(ic,:)) + cell_ave_sol(ic,:)
+      else ! 1 < fs <= 2: blend u_safe -> u_ave
+        do n = n1,n2
+          usp(n,:) = (two - filter_strength) * &
+                     (usp_filtered(n,:) - cell_ave_sol(ic,:)) + &
+                     cell_ave_sol(ic,:)
         end do
       end if
       !
@@ -554,41 +591,40 @@ continue!
       !
     end if ! Filter IF
     !
-    !
-    ! Update solution point entropy for bad cells
-    call update_thermo_properties(n1,n2,usp,gpsp)
+    ! Update solution point thermo and entropy for limited cells
+    call update_thermo_properties(n1,n2,usp,gpsp,loc="cell",caller_name=pname)
     !
     ! SETH : MAKE A SUBROUTINE TO COMPUTE ENTROPY OVER A LOOP OF POINTS
     ! entropycalculation
-    entropy_sp(n1:n2)= (gpsp(n1:n2,npres)*(usp(n1:n2,nec)**(-gpsp(n1:n2,ngamm))))
-    !
-    if (entropy_limiter%Check_Faces) then
-    do ncf = 1,size(cell(ic)%face)
-      nf  = cell(ic)%face(ncf)%idx  ! index of the current face
-      sf  = cell(ic)%face(ncf)%side ! side of face that cell nc is on
-      f1  = face(nf)%beg_fp
-      f2  = face(nf)%end_fp
-      ! over the face points
-      entropy_fp(f1:f2)= (facegpsp(f1:f2,npres,sf)*&
-                            (faceusp(f1:f2,nec,sf)**(-facegpsp(f1:f2,ngamm,sf))))
-    end do
+    if (ncs == 0) then
+      entropy_sp(n1:n2) = gpsp(n1:n2,npres) * (usp(n1:n2,nec)**(-gam))
+    else
+      entropy_sp(n1:n2) = gpsp(n1:n2,npres) * &
+                          (usp(n1:n2,nec)**(-gpsp(n1:n2,ngamm)))
     end if
     !
-    
   end do cells_of_grid
   !
   if (entropy_limiter%Check_Faces) then
     call interp_cv_to_flxpts(999,nst,cv_only=true)
     do ic = 1,ncell
-      if (.not.  bad_cell(ic)) cycle
+      if (.not. bad_cell(ic)) cycle
       do ncf = 1,size(cell(ic)%face)
         nf  = cell(ic)%face(ncf)%idx  ! index of the current face
         sf  = cell(ic)%face(ncf)%side ! side of face that cell nc is on
         f1  = face(nf)%beg_fp
         f2  = face(nf)%end_fp
+        call update_thermo_properties(f1,f2, &
+                                      faceusp(:,:,sf),facegpsp(:,:,sf), &
+                                      loc="face",caller_name=pname)
         ! over the face points
-        entropy_fp(f1:f2)= (facegpsp(f1:f2,npres,sf)*&
-                              (faceusp(f1:f2,nec,sf)**(-facegpsp(f1:f2,ngamm,sf))))
+        if (ncs == 0) then
+          entropy_fp(f1:f2) = facegpsp(f1:f2,npres,sf) * &
+                              (faceusp(f1:f2,nec,sf)**(-gam))
+        else
+          entropy_fp(f1:f2) = facegpsp(f1:f2,npres,sf) * &
+                              (faceusp(f1:f2,nec,sf)**(-facegpsp(f1:f2,ngamm,sf)))
+        end if
       end do
     end do
   end if
@@ -596,11 +632,14 @@ continue!
   !       JUST ADD THE IS_CURRENT CRAP
   !
   call deallocate_cell_ave()
-  deallocate(cell_ave_entropy)
-  if (allocated(gp_filtered)) deallocate(gp_filtered)
-  if (allocated(usp_filtered)) deallocate(usp_filtered)
-  if (allocated(bad_cell)) deallocate ( bad_cell )
-  if (allocated(troubled_cell)) deallocate ( troubled_cell )
+  if (allocated(cell_ave_entropy)) deallocate(cell_ave_entropy)
+  if (allocated(gp_filtered))      deallocate(gp_filtered)
+  if (allocated(usp_filtered))     deallocate(usp_filtered)
+  if (allocated(usp_temp))         deallocate(usp_temp)
+  if (allocated(ufp_filtered))     deallocate(ufp_filtered)
+  if (allocated(ufp_temp))         deallocate(ufp_temp)
+  if (allocated(bad_cell))         deallocate(bad_cell)
+  if (allocated(troubled_cell))    deallocate(troubled_cell)
   !
   call debug_timer(leaving_procedure,pname)
   !
@@ -609,13 +648,333 @@ end subroutine perform_entropy_limiting
 !###############################################################################
 !###############################################################################
 !###############################################################################
+!
+pure function compute_entropy_badness(s_pt, rho_pt, gam_pt, s_ave, rho_ave, &
+                                      s_min, interp_opt) result(badness)
+  !> Compute the point-local Zhang-Shu damping ratio (badness in [0,1])
+  !> needed to satisfy the minimum entropy bound s_min.
+  !
+  !.. Formal Arguments ..
+  real(wp), intent(in) :: s_pt, rho_pt, gam_pt, s_ave, rho_ave, s_min
+  integer,  intent(in) :: interp_opt
+  real(wp)             :: badness
+  !
+  !.. Local Scalars ..
+  real(wp) :: s_delta, rrat, denom, badsp
+  !
+continue
+  !
+  select case (interp_opt)
+    case (ENTLIM_FUN__Linear)
+      ! standard linear interpolant
+      s_delta = s_ave - s_min
+      denom   = s_pt - s_min
+      denom   = denom + sign(eps12, denom)
+      badsp   = s_delta / denom
+      !
+    case (ENTLIM_FUN__DensityWeighted)
+      ! Density weighted interpolant
+      s_delta = rho_ave * (s_ave - s_min)
+      denom   = s_delta - rho_pt * (s_pt - s_min)
+      denom   = denom + sign(eps12, denom)
+      badsp   = s_delta / denom
+      !
+    case (ENTLIM_FUN__LogScaled)
+      ! Totally obvious formula which adds some extra concavity to the interpolant fxn
+      ! NOTE: these equations probably merit some kind of explanation either here or in docs
+      s_delta = log(max(eps12, s_ave) / max(eps12, s_min))
+      denom   = log(max(eps12, s_ave) / max(eps12, s_pt))
+      denom   = denom + sign(eps12, denom)
+      badsp   = s_delta / denom
+      !
+    case (ENTLIM_FUN__LogScaledPade)
+      ! Pade approx (log scaled using an approximation for the log function)
+      s_delta = (s_ave - s_min) / max(eps12, s_ave - s_pt)
+      badsp   = s_delta * (s_ave + s_pt) / max(eps12, s_ave + s_min)
+      !
+    case default ! (ENTLIM_FUN__LinearLvIhme)
+      ! entropy bounded dg scheme for euler eqns - Lv, Ihme - plus some algebra
+      ! if rrat == 1, it should reproduce ENTLIM_FUN__Linear
+      ! if rrat <  1, it will add more dissipation
+      s_delta = s_pt - s_min
+      rrat    = (rho_ave / max(eps12, rho_pt))**gam_pt
+      denom   = s_delta - rrat * (s_ave - s_min)
+      denom   = denom + sign(eps12, denom)
+      badsp   = s_delta / denom
+      !
+  end select
+  !
+  badness = min(max(badsp, zero), one)
+  !
+end function compute_entropy_badness
+!
+!###############################################################################
+!###############################################################################
+!###############################################################################
+!
+function compute_scaled_filter_strength(s_pt, badness, s_ave, u_filt_pt, &
+                                        gp_filt, pname) result(fssp)
+  !> Stage 2 of 2-stage positivity-guarded homotopy for ENTLIM_OPT__ScaledFilter:
+  !> Translate point badness to filter strength fssp in [0, 2] along the
+  !> piecewise homotopy u -> u_safe (0..1) -> u_ave (1..2).
+  !
+  use thermo_mod, only : update_thermo_properties
+  !
+  !.. Formal Arguments ..
+  real(wp),         intent(in)    :: s_pt, badness, s_ave
+  real(wp),         intent(inout) :: u_filt_pt(:)
+  real(wp),         intent(inout) :: gp_filt(:)
+  character(len=*), intent(in)    :: pname
+  real(wp)                        :: fssp
+  !
+  !.. Local Scalars ..
+  real(wp) :: sol_ave_jump, fil_ave_jump, target_jump, denom, entropy_filtered
+  !
+continue
+  !
+  sol_ave_jump = s_pt - s_ave
+  target_jump  = badness * sol_ave_jump
+  !
+  ! Evaluate thermo and entropy of the positivity-guarded filtered state u_safe
+  call update_thermo_properties(u_filt_pt, gp_filt, pname)
+  call calculate_entropy_1p(u_filt_pt, gp_filt, entropy_filtered)
+  fil_ave_jump = entropy_filtered - s_ave
+  !
+  if (fil_ave_jump >= target_jump) then
+    ! Stage 2a: u_safe satisfies the target entropy; blend u -> u_safe (fssp in [0,1])
+    denom = sol_ave_jump - fil_ave_jump
+    denom = denom + sign(eps12, denom)
+    fssp  = (one - badness) * sol_ave_jump / denom
+    fssp  = min(one, max(zero, fssp))
+  else
+    ! Stage 2b: u_safe still violates target entropy; blend u_safe -> u_ave (fssp in [1,2])
+    if (fil_ave_jump >= -eps12) then
+      fssp = two
+    else
+      denom = fil_ave_jump + sign(eps12, fil_ave_jump)
+      fssp  = (two * fil_ave_jump - target_jump) / denom
+      fssp  = min(two, max(one, fssp))
+    end if
+  end if
+  !
+end function compute_scaled_filter_strength
+!
+!###############################################################################
+!###############################################################################
+!###############################################################################
+!
+pure function cell_has_pressure_jump(ic, jump_tol) result(has_jump)
+  !> Returns true if any interior or MPI-partition face of cell ic has a
+  !> relative pressure jump |p_L - p_R| / (0.5*(|p_L| + |p_R|)) >= jump_tol.
+  !
+  use geomvar_mod, only : cell, face, bface, nfbnd
+  use flowvar_mod, only : facegpsp
+  !
+  !.. Formal Arguments ..
+  integer,  intent(in) :: ic
+  real(wp), intent(in) :: jump_tol
+  logical(lk)          :: has_jump
+  !
+  !.. Local Scalars ..
+  integer  :: ncf, nf, f1, f2, nfp
+  real(wp) :: p_l, p_r, p_avg
+  !
+continue
+  !
+  has_jump = fals
+  !
+  do ncf = 1,size(cell(ic)%face)
+    nf = cell(ic)%face(ncf)%idx
+    ! Check interior faces and MPI partition faces (skip physical boundaries)
+    if (nf <= nfbnd) then
+      if (bface(1,nf) /= bc_cpu_bnd) cycle
+    end if
+    f1 = face(nf)%beg_fp
+    f2 = face(nf)%end_fp
+    do nfp = f1,f2
+      p_l   = facegpsp(nfp,npres,1)
+      p_r   = facegpsp(nfp,npres,2)
+      p_avg = half * (abs(p_l) + abs(p_r))
+      if (p_avg > eps12) then
+        if (abs(p_l - p_r) / p_avg >= jump_tol) then
+          has_jump = true
+          return
+        end if
+      end if
+    end do
+  end do
+  !
+end function cell_has_pressure_jump
+!
+!###############################################################################
+!###############################################################################
+!###############################################################################
+!
+subroutine recover_filtered_positivity(ic, n1, n2, check_faces, check_nodes, &
+                                       u_ave, usp_filt, dens_lim, u_lim, &
+                                       ufp_filt)
+  !> Stage 1 of 2-stage positivity-guarded homotopy for ENTLIM_OPT__ScaledFilter:
+  !> Verify that the modal-filtered state u_filt satisfies mixture density,
+  !> species density, and internal energy positivity at solution points (and
+  !> face/node points if active). If violated, scale u_filt -> u_ave by the
+  !> minimum required convex factor theta_pos in [0,1].
+  !
+  use geomvar_mod,    only : cell, face
+  use mlp_mod,        only : interp_cv_to_nodepts
+  use positivity_mod, only : solve_quadratic_internal_energy
+  use thermo_mod,     only : e_species_min, update_mixture_density
+  !
+  !.. Formal Arguments ..
+  integer,     intent(in)    :: ic, n1, n2
+  logical(lk), intent(in)    :: check_faces, check_nodes
+  real(wp),    intent(in)    :: u_ave(:)
+  real(wp),    intent(inout) :: usp_filt(:,:)
+  real(wp),    intent(in)    :: dens_lim, u_lim
+  real(wp),    intent(inout), optional :: ufp_filt(:,:,:)
+  !
+  !.. Local Parameters ..
+  integer, parameter :: maxNP = 8
+  !
+  !.. Local Scalars ..
+  integer     :: n, n0, m, ncf, nf, sf, f1, f2, nfp, nn, num_cell_nodes
+  real(wp)    :: theta_pos, theta_pt, e_min_ave
+  logical(lk) :: use_tpg_emin
+  !
+  !.. Local Arrays ..
+  real(wp) :: node_u_filt(1:maxNP,1:nq)
+  !
+continue
+  !
+  use_tpg_emin = (ncs > 0) .and. allocated(e_species_min)
+  !
+  e_min_ave = zero
+  if (use_tpg_emin) then
+    do m = 1,ncs
+      e_min_ave = e_min_ave + max(zero, u_ave(m)) * e_species_min(m)
+    end do
+  end if
+  !
+  theta_pos = one
+  !
+  ! Ensure mixture density is consistent with species densities before checks
+  if (ncs > 0) then
+    call update_mixture_density(n1, n2, usp_filt)
+  end if
+  !
+  ! Check solution points
+  do n = n1,n2
+    call point_positivity_theta(usp_filt(n,1:nq), theta_pt)
+    if (theta_pt < theta_pos) theta_pos = theta_pt
+  end do
+  !
+  ! Check face points if active
+  if (check_faces .and. present(ufp_filt)) then
+    do ncf = 1,size(cell(ic)%face)
+      nf = cell(ic)%face(ncf)%idx
+      sf = cell(ic)%face(ncf)%side
+      f1 = face(nf)%beg_fp
+      f2 = face(nf)%end_fp
+      do nfp = f1,f2
+        call point_positivity_theta(ufp_filt(nfp,1:nq,sf), theta_pt)
+        if (theta_pt < theta_pos) theta_pos = theta_pt
+      end do
+    end do
+  end if
+  !
+  ! Check node points if active
+  if (check_nodes) then
+    num_cell_nodes = size(cell(ic)%node)
+    n0 = n1 - 1
+    call interp_cv_to_nodepts(cell(ic), n0, usp_filt, node_u_filt)
+    if (ncs > 0) then
+      call update_mixture_density(1, num_cell_nodes, node_u_filt)
+    end if
+    do nn = 1,num_cell_nodes
+      call point_positivity_theta(node_u_filt(nn,1:nq), theta_pt)
+      if (theta_pt < theta_pos) theta_pos = theta_pt
+    end do
+  end if
+  !
+  if (theta_pos >= one) return
+  !
+  ! Recover positivity along u_filt -> u_ave
+  do n = n1,n2
+    usp_filt(n,1:nq) = u_ave(1:nq) + theta_pos * (usp_filt(n,1:nq) - u_ave(1:nq))
+  end do
+  !
+  if (check_faces .and. present(ufp_filt)) then
+    do ncf = 1,size(cell(ic)%face)
+      nf = cell(ic)%face(ncf)%idx
+      sf = cell(ic)%face(ncf)%side
+      f1 = face(nf)%beg_fp
+      f2 = face(nf)%end_fp
+      do nfp = f1,f2
+        ufp_filt(nfp,1:nq,sf) = u_ave(1:nq) + &
+                                theta_pos * (ufp_filt(nfp,1:nq,sf) - u_ave(1:nq))
+      end do
+    end do
+  end if
+  !
+contains
+  !
+  pure subroutine point_positivity_theta(u_pt, th_out)
+    real(wp), intent(in)  :: u_pt(:)
+    real(wp), intent(out) :: th_out
+    real(wp)              :: th_tmp, th_e, e_min_pt
+    integer               :: ms
+    !
+    th_out = one
+    !
+    ! Linear mixture-density bound
+    if (u_pt(nec) < dens_lim) then
+      if (u_ave(nec) > dens_lim) then
+        th_tmp = (u_ave(nec) - dens_lim) / max(eps14, u_ave(nec) - u_pt(nec))
+        th_out = min(th_out, min(one, max(zero, th_tmp)))
+      else
+        th_out = zero
+        return
+      end if
+    end if
+    !
+    ! Linear species-density bounds
+    if (ncs > 0) then
+      do ms = 1,ncs
+        if (u_pt(ms) < zero) then
+          if (u_ave(ms) > zero) then
+            th_tmp = u_ave(ms) / max(eps14, u_ave(ms) - u_pt(ms))
+            th_out = min(th_out, min(one, max(zero, th_tmp)))
+          else
+            th_out = zero
+            return
+          end if
+        end if
+      end do
+    end if
+    !
+    ! Exact quadratic internal-energy bound
+    e_min_pt = zero
+    if (use_tpg_emin) then
+      do ms = 1,ncs
+        e_min_pt = e_min_pt + max(zero, u_pt(ms)) * e_species_min(ms)
+      end do
+    end if
+    call solve_quadratic_internal_energy(u_ave, u_pt, e_min_ave, e_min_pt, &
+                                         u_lim, th_e)
+    th_out = min(th_out, th_e)
+    !
+  end subroutine point_positivity_theta
+  !
+end subroutine recover_filtered_positivity
+!
+!###############################################################################
+!###############################################################################
 !###############################################################################
 !
 subroutine calculate_entropy_bounds(is_first_iter)
-  ! Find the minimum entropy on an element and it's face neighbors
+  ! Find the minimum entropy on an element and its face neighbors
   !
-  ! -Comunicate the cell minimum to MPI partition neighbors
-  ! -Find the neighborhood minimum amonng MPI Rank partners
+  ! -Communicate the cell minimum to MPI partition neighbors
+  ! -Find the neighborhood minimum among MPI Rank partners
   !
   !.. Use Statements ..
   use geomvar_mod,  only : ncell,cell,face,n_solpts,bface,n_flxpts
@@ -626,22 +985,19 @@ subroutine calculate_entropy_bounds(is_first_iter)
   !
   !.. Local Parameters ..
   character(len=*), parameter :: pname = "calculate_entropy_bounds"
-  logical, intent(in)     :: is_first_iter
+  logical, intent(in)         :: is_first_iter
   !
   !.. Local Scalars ..
-  real(wp)      :: point_entropy, stol
-  logical(lk)   :: update_min = true
+  real(wp)      :: stol
   integer       :: ic,lif,gif,icfn,side,n1,n2,n,nf,f1,f2
-  integer       :: ncf,sf
   !.. Local Arrays ..
-  real(wp), allocatable      :: smin_tmp(:)
+  real(wp), allocatable :: smin_tmp(:)
   !
-  continue
+continue
   !
   call debug_timer(entering_procedure,pname)
   !
   stol = entropy_limiter%Tolerance
-  !
   !
   if (.not. allocated(entropy_minimum)) then
     allocate(entropy_minimum(ncell), source=1.0E99_wp)
@@ -664,29 +1020,28 @@ subroutine calculate_entropy_bounds(is_first_iter)
   ! ===============================================
   ! NOTE: Can optimize by saving entropy calculated during filter application
   !
-  ! > Reset at each evaulation of fxn
+  ! > Reset at each evaluation of fxn
   entropy_minimum(:) = 1.0E99_wp
   !
   if (ncs == 0) then
     ! regular plain old air, no funny business
     gpsp(1:n_solpts,ngamm) = gam
   end if
-    !
-  do ic =1,ncell
+  !
+  do ic = 1,ncell
     n1 = cell(ic)%beg_sp ! beginning solution point index for this cell
     n2 = cell(ic)%end_sp ! ending    solution point index for this cell
     !
-    do n=n1,n2
+    do n = n1,n2
       !
-      if (is_first_iter) then 
+      if (is_first_iter) then
         ! entropycalculation
-        entropy_sp(n)= (gpsp(n,npres)*(usp(n,nec)**(-gpsp(n,ngamm))))
+        entropy_sp(n) = gpsp(n,npres) * (usp(n,nec)**(-gpsp(n,ngamm)))
       end if
       !
       entropy_minimum(ic) = min(entropy_sp(n), entropy_minimum(ic))
       !
     end do
-    !
     !
     ! >> get minimum from face points too
     ! ..... disabled because this kills the dissipation from the method
@@ -697,7 +1052,7 @@ subroutine calculate_entropy_bounds(is_first_iter)
 !!!      f1  = face(nf)%beg_fp
 !!!      f2  = face(nf)%end_fp
 !!!      ! over the face points
-!!!      if (is_first_iter) then 
+!!!      if (is_first_iter) then
 !!!        entropy_fp(f1:f2)= (facegpsp(f1:f2,npres,sf)*&
 !!!                         (faceusp(f1:f2,nec,sf)**(-facegpsp(f1:f2,ngamm,sf))))
 !!!      end if
@@ -723,18 +1078,12 @@ subroutine calculate_entropy_bounds(is_first_iter)
     !
     entropy_comm(f1:f2,1) = entropy_minimum(bface(2,nf))
     !
-    !
   end do
-  !
   !
   ! > Step 2: Compare face neighbors and update rank local minimum bounds
   smin_tmp = entropy_minimum ! Auto
   !
   do ic = 1,ncell
-    ! > Get face neighbors
-    !smin_tmp(ic) = entropy_minimum(ic)
-    !
-    !
     do lif = 1, size(cell(ic)%face(:))
       ! lif = local index of face
       ! gif = global index of face
@@ -756,14 +1105,13 @@ subroutine calculate_entropy_bounds(is_first_iter)
       smin_tmp(ic) = min(smin_tmp(ic), entropy_minimum(icfn))
       !
     end do
-    !
   end do
   !
   ! First try exp(Entropy) - stol    (good tolerancing for low entropy)
-  entropy_minimum(:) = max(eps12,smin_tmp(:) - stol)   
-  ! Then try exp(Entropy - stop)     (tolerancing for high entropy)
-  entropy_minimum(:) = min(entropy_minimum(:),(smin_tmp(:)*EXP(-stol)))
- !entropy_minimum(:) = min(entropy_minimum(:),(smin_tmp(:)*EXP(-one+stol)))
+  entropy_minimum(:) = max(eps12, smin_tmp(:) - stol)
+  ! Then try exp(Entropy - stol)     (tolerancing for high entropy)
+  entropy_minimum(:) = min(entropy_minimum(:), (smin_tmp(:) * exp(-stol)))
+ !entropy_minimum(:) = min(entropy_minimum(:), (smin_tmp(:) * exp(-one+stol)))
   !
   call debug_timer(leaving_procedure,pname)
   !
@@ -772,61 +1120,72 @@ end subroutine calculate_entropy_bounds
 !###############################################################################
 !###############################################################################
 !###############################################################################
-!###############################################################################
 !
 subroutine update_parallel_entropy_bounds
   !
   ! communication happens during exchange faceusp
   !
-  ! After communication of entropy is done, update minimums for face neighbors
-  ! Also check for physical boundary conditions which will lower the entropy 
-  !                 (isothermal cold walls)
+  ! After communication of entropy is done, update minimums for face neighbors.
+  ! Also check for physical boundary conditions which will lower the entropy
+  ! (isothermal cold walls).
+  ! Applies the exact same stol / exp(-stol) relaxation as interior faces
+  ! uniformly on both MPI partition faces and physical boundary faces.
   !
   use geomvar_mod,  only : bface,face,n_phys_bnd_flxpts
   use parallel_mod, only : entropy_comm
   use eqn_idx_mod,  only : nec,ngamm,npres
   use flowvar_mod,  only : facegpsp,faceusp
+  use ovar,         only : gam
   !
   ! .. Variable Declarations ..
   !
-  integer  :: nf,f1,f2,ie 
-  real(wp), dimension(:), allocatable :: p,rho,g
-  real(wp) :: emin0
+  integer  :: nf,f1,f2,ie,n
+  real(wp) :: stol,s_raw,s_rel,g_pt
   !
   ! bc_comm = + periodic
   !
 continue
-  ! > Loop parallel boundary faces
+  !
+  stol = entropy_limiter%Tolerance
+  !
+  ! > Loop parallel and physical boundary faces
   do nf = 1,size(bface,dim=2)
     if (bface(1,nf) == bc_cpu_bnd) then
-    ! This is a communication / boundary element
-    ! Set the appropriate entry in the comm array
-    !
-    f1  = face(nf)%beg_fp
-    !
-    ie = bface(2,nf)
-    emin0 = entropy_minimum(ie)
-    entropy_minimum(ie) = min( entropy_comm(f1,2), emin0)
-    !
-    else if (face(nf)%beg_fp < n_phys_bnd_flxpts) then
-      ! This face is a phycal bondary and we need to make it see the entropy there
-      f1 = face(nf)%beg_fp
-      f2 = face(nf)%end_fp
+      ! Communication / partition boundary face:
+      ! Apply the same stol / exp(-stol) relaxation as interior faces
+      f1    = face(nf)%beg_fp
+      ie    = bface(2,nf)
+      s_raw = entropy_comm(f1,2)
+      s_rel = min(max(eps12, s_raw - stol), s_raw * exp(-stol))
+      entropy_minimum(ie) = min(entropy_minimum(ie), s_rel)
       !
-      p   = facegpsp(f1:f2,npres,2)
-      g   = facegpsp(f1:f2,ngamm,2)
-      rho = faceusp(f1:f2,nec,2)
-      !
-      ie = bface(2,nf)
-      emin0 = entropy_minimum(ie)
-      entropy_minimum(ie) = min(emin0, minval(p*rho**(-g)))
+    else if (face(nf)%beg_fp <= n_phys_bnd_flxpts) then
+      ! Physical boundary face: include ghost/boundary entropy with uniform
+      ! stol / exp(-stol) relaxation
+      f1    = face(nf)%beg_fp
+      f2    = face(nf)%end_fp
+      s_raw = 1.0E99_wp
+      do n = f1,f2
+        if (faceusp(n,nec,2) > zero .and. facegpsp(n,npres,2) > zero) then
+          if (ncs == 0) then
+            g_pt = gam
+          else
+            g_pt = facegpsp(n,ngamm,2)
+          end if
+          s_raw = min(s_raw, facegpsp(n,npres,2) * (faceusp(n,nec,2)**(-g_pt)))
+        end if
+      end do
+      if (s_raw < 1.0E98_wp) then
+        ie    = bface(2,nf)
+        s_rel = min(max(eps12, s_raw - stol), s_raw * exp(-stol))
+        entropy_minimum(ie) = min(entropy_minimum(ie), s_rel)
+      end if
     end if
     !
   end do
   !
 end subroutine update_parallel_entropy_bounds
 !
-!###############################################################################
 !###############################################################################
 !###############################################################################
 !###############################################################################
@@ -839,16 +1198,16 @@ subroutine calculate_entropy_1p(cv,gp,entropy)
   use thermo_mod,   only : compute_mixture_rgas
   use ovar,         only : gam
   !
-  ! .. Arguments .. 
+  ! .. Arguments ..
   real(wp)  :: cv(:), gp(:), entropy
   !
   ! .. Locals ..
-  integer   :: ics 
+  integer   :: ics
   real(wp)  :: wtmol_mix_inv, rgas_mix
   real(wp), allocatable  :: ysp(:), xsp(:)
   real(wp), allocatable  :: s_sp(:,:)
   !
-  continue
+continue
   !
   if (ncs == 0) then
     ! regular plain old air, no funny business
@@ -860,7 +1219,6 @@ subroutine calculate_entropy_1p(cv,gp,entropy)
   !
 end subroutine calculate_entropy_1p
 !
-!###############################################################################
 !###############################################################################
 !###############################################################################
 !###############################################################################

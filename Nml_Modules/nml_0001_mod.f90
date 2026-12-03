@@ -152,6 +152,7 @@ module nml_0001_mod
   use ovar, only : Limiting_Interval        => Limiter_Interval
   use ovar, only : Limiting_Interval_Output => Marker_Stored_Interval
   use ovar, only : thermofix
+  use ovar, only : entropy_limiter
   use ovar, only : loc_output_pts, loc_init_pts, loc_error_pts
   use ovar, only : vortex_bigR, vortex_bigGam
   use ovar, only : output_plot3d_to_tecplot, output_bface_array
@@ -1170,6 +1171,8 @@ subroutine ionml_input()
                      Limiting_Interval, Limiting_Interval_Output
   ! CHECK/FIX BAD THERMO PROPERTIES (PRES,TEMP,DENS)
   namelist / input / thermofix
+  ! ENTROPY LIMITER OPTIONS AND SETTINGS
+  namelist / input / entropy_limiter
   ! OUTPUT THE STATISTICS OF THE LIMITER
   namelist / input / output_limiter_statistics
   ! OPTION TO OUTPUT FILTER DIAGONALS TO FILE
@@ -1839,6 +1842,26 @@ continue
                 thermofix%min_temperature          ,   100._wp              )
       call set('Thermofix%Min_Density             ',                        &
                 thermofix%min_density              ,  0.001_wp              )
+      call set('Thermofix%Max_Temperature         ',                        &
+                thermofix%max_temperature          , 15000._wp              )
+      call set('Thermofix%Max_Mach                ',                        &
+                thermofix%max_mach                 ,    25._wp              )
+      !}}}
+!{{{  ! ENTROPY LIMITER OPTIONS AND SETTINGS
+      call set('Entropy_Limiter%Option            ',                        &
+                Entropy_Limiter%Option             , ENTLIM_OPT__OFF        )
+      call set('Entropy_Limiter%Interpolant       ',                        &
+                Entropy_Limiter%Interpolant        , ENTLIM_FUN__LinearLvIhme)
+      call set('Entropy_Limiter%Tolerance         ',                        &
+                Entropy_Limiter%Tolerance          , eps3                   )
+      call set('Entropy_Limiter%Check_Faces       ',                        &
+                Entropy_Limiter%Check_Faces        , fals                   )
+      call set('Entropy_Limiter%Check_Nodes       ',                        &
+                Entropy_Limiter%Check_Nodes        , fals                   )
+      call set('Entropy_Limiter%Jump_Gating       ',                        &
+                Entropy_Limiter%Jump_Gating        , fals                   )
+      call set('Entropy_Limiter%Jump_Tol          ',                        &
+                Entropy_Limiter%Jump_Tol           , 0.05_wp                )
       !}}}
 !{{{  ! OUTPUT THE STATISTICS OF THE LIMITER
       call set('Output_Limiter_Statistics         ',                        &

@@ -2061,6 +2061,10 @@ continue
                 thermofix%min_temperature        ,   100._wp                )
       call set('Thermofix%Min_Density           ',                          &
                 thermofix%min_density            ,  0.001_wp                )
+      call set('Thermofix%Max_Temperature       ',                          &
+                thermofix%max_temperature        , 15000._wp                )
+      call set('Thermofix%Max_Mach              ',                          &
+                thermofix%max_mach               ,    25._wp                )
       !
       call set('Positivity%Option               ',                          &
                 Positivity%Option                , POSLIM_OPT__OFF          )
@@ -2077,10 +2081,14 @@ continue
                 Entropy_Limiter%Tolerance        , eps3                     )
       call set('Entropy_Limiter%Check_Faces     ',                          &
                 Entropy_Limiter%Check_Faces      , fals                     )
-     !call set('Entropy_Limiter%Check_Nodes     ',                          &
-     !          Entropy_Limiter%Check_Nodes      , fals                     )
+      call set('Entropy_Limiter%Check_Nodes     ',                          &
+                Entropy_Limiter%Check_Nodes      , fals                     )
      !call set('Entropy_Limiter%Check_Global    ',                          &
      !          Entropy_Limiter%Check_Global     , fals                     )
+      call set('Entropy_Limiter%Jump_Gating     ',                          &
+                Entropy_Limiter%Jump_Gating      , fals                     )
+      call set('Entropy_Limiter%Jump_Tol        ',                          &
+                Entropy_Limiter%Jump_Tol         , 0.05_wp                  )
       !
       call iow_footer()
     case ( NMLaction_Read )

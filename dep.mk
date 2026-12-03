@@ -192,9 +192,12 @@ $(OBJDIR)/entropy_limiter_mod.o : entropy_limiter_mod.f90 \
                         $(OBJDIR)/ovar_mod.o \
                         $(OBJDIR)/limiters_mod.o \
                         $(OBJDIR)/flowvar_mod.o \
+                        $(OBJDIR)/flux_mod.o \
+                        $(OBJDIR)/mlp_mod.o \
+                        $(OBJDIR)/positivity_mod.o \
                         $(OBJDIR)/thermo_mod.o \
                         $(OBJDIR)/transport_mod.o \
-                        $(OBJDIR)/parallel_mod.o 
+                        $(OBJDIR)/parallel_mod.o
 
 $(OBJDIR)/eperk_mod.o : eperk_mod.f90 \
               $(OBJDIR)/kind_types_mod.o \
