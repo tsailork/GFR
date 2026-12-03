@@ -3,22 +3,56 @@
 ###  Compiler/System specific definitions to build GFR  ###
 ###########################################################
 
+# Detect HPE Cray Programming Environment (PE_ENV / ftn wrapper)
+ifneq (,$(filter $(PE_ENV),INTEL GNU CRAY AOCC NVIDIA))
+  CRAY_PE := 1
+else ifeq "$(GFR_FC)" "ftn"
+  CRAY_PE := 1
+endif
+
 # MPI compiler wrappers for Fortran and C
-FC := $(GFR_FC)
-CC := $(GFR_CC)
+ifdef GFR_FC
+  FC := $(GFR_FC)
+else ifeq "$(CRAY_PE)" "1"
+  FC := ftn
+else
+  FC ?= mpifort
+endif
+
+ifdef GFR_CC
+  CC := $(GFR_CC)
+else ifeq "$(CRAY_PE)" "1"
+  CC := cc
+else
+  CC ?= mpicc
+endif
 
 # Compiler family/brand
 #    Working values: intel, oneapi
 #    Future  values: aocc, cray, gnu, nvidia
-COMPFAMILY := $(GFR_CompFamily)
+ifdef GFR_CompFamily
+  COMPFAMILY ?= $(GFR_CompFamily)
+else ifeq "$(PE_ENV)" "INTEL"
+  COMPFAMILY ?= oneapi
+else ifeq "$(PE_ENV)" "GNU"
+  COMPFAMILY ?= gnu
+else ifeq "$(PE_ENV)" "CRAY"
+  COMPFAMILY ?= cray
+else ifeq "$(PE_ENV)" "AOCC"
+  COMPFAMILY ?= aocc
+else ifeq "$(PE_ENV)" "NVIDIA"
+  COMPFAMILY ?= nvidia
+else
+  COMPFAMILY ?= $(GFR_CompFamily)
+endif
 
 # Batch Scheduler
 #    Working values: pbs, "", not-defined (last two are identical)
 #    Future  values: slurm
- BATCH_SCHEDULER := $(GFR_Scheduler)
+BATCH_SCHEDULER ?= $(GFR_Scheduler)
 
 # Directory to put Executables
-EXEDIR := $(CURDIR)/bin
+EXEDIR ?= $(CURDIR)/bin
 
 # Paths to install directories of required libraries
 # not including lib or include sub-directories, e.g.,
@@ -91,12 +125,14 @@ endif
 # Select the MPI Fortran module to access
 #     MPIFPP := -DUSE_MPI_F08  => USE MPI_F08
 #     MPIFPP :=                => USE MPI
-MPIFPP := -DUSE_MPI_F08
-ifneq "$(FC)" "ftn"
-ifneq "$(COMPFAMILY)" "intel"
-MPIFPP :=
-endif
-endif
-ifeq "$(COMPFAMILY)" "aocc"
-MPIFPP :=
+ifeq "$(origin MPIFPP)" "undefined"
+  MPIFPP := -DUSE_MPI_F08
+  ifneq "$(FC)" "ftn"
+    ifeq (,$(filter $(COMPFAMILY),intel oneapi))
+      MPIFPP :=
+    endif
+  endif
+  ifeq "$(COMPFAMILY)" "aocc"
+    MPIFPP :=
+  endif
 endif
