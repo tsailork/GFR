@@ -19,6 +19,14 @@ module transport_mod
   real(wp), allocatable, save :: visc_coef(:,:)
   real(wp), allocatable, save :: cond_coef(:,:)
   !
+  real(wp), allocatable, save :: wilke_rrmw(:,:)
+  real(wp), allocatable, save :: wilke_denomi(:,:)
+  !
+  real(wp), allocatable, save :: xi_ws(:,:)
+  real(wp), allocatable, save :: rmui_ws(:,:)
+  real(wp), allocatable, save :: rmci_ws(:,:)
+  real(wp), allocatable, save :: phi_sum_ws(:,:)
+  !
   real(wp), save :: visc_temp_min = 10.0_wp
   real(wp), save :: cond_temp_min = 10.0_wp
   !
@@ -66,7 +74,8 @@ subroutine init_transport_mod(cv,gp,ref_length)
   use ovar, only : suth_Tref,suth_Sref
   use ovar, only : suth_muref,suth_c1
   use ovar, only : muref,muref_nd,reyref
-  use ovar, only : rhoref,aref,machref,tref
+  use ovar,       only : rhoref,aref,machref,tref
+  use thermo_mod, only : wtmol
   !
   !.. Formal Arguments ..
   real(wp),    intent(in) :: cv(:)
@@ -74,7 +83,7 @@ subroutine init_transport_mod(cv,gp,ref_length)
   real(wp),    intent(in) :: ref_length
   !
   !.. Local Scalars ..
-  integer  :: ierr
+  integer  :: i,j,ierr
   real(wp) :: muref_scale,tref_scale,reyn
   !
   !.. Local Parameters ..
@@ -153,6 +162,27 @@ continue
         call hardwired_Sutherlands_coefficients
         !
       end if
+      !
+      ! Precompute constant (ncs x ncs) Wilke mixing rule matrices
+      !
+      if (allocated(wilke_rrmw)) deallocate ( wilke_rrmw )
+      allocate ( wilke_rrmw(1:ncs,1:ncs) , source=zero , &
+                 stat=ierr , errmsg=error_message )
+      call alloc_error(pname,"wilke_rrmw",1,__LINE__,__FILE__, &
+                       ierr,error_message)
+      !
+      if (allocated(wilke_denomi)) deallocate ( wilke_denomi )
+      allocate ( wilke_denomi(1:ncs,1:ncs) , source=zero , &
+                 stat=ierr , errmsg=error_message )
+      call alloc_error(pname,"wilke_denomi",1,__LINE__,__FILE__, &
+                       ierr,error_message)
+      !
+      do i = 1,ncs
+        do j = 1,ncs
+          wilke_rrmw(j,i)   = sqrt( wtmol(j) / wtmol(i) )
+          wilke_denomi(j,i) = one / sqrt( eight * (one + wtmol(i) / wtmol(j)) )
+        end do
+      end do
       !
     else
       !
@@ -238,17 +268,14 @@ subroutine update_transport_properties_1p(cv_1p,gp_1p)
   real(wp),    intent(in) :: cv_1p(:)
   real(wp), intent(inout) :: gp_1p(:)
   !
-  !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: cv(:,:)
-  real(wp), allocatable :: gp(:,:)
+  !.. Local Arrays ..
+  real(wp) :: cv(1:1,1:nq)
+  real(wp) :: gp(1:1,1:ng)
   !
   !.. Local Parameters ..
   character(len=*), parameter :: pname = "update_transport_properties_1p"
   !
 continue
-  !
-  allocate ( cv(1:1,1:nq) , source=zero )
-  allocate ( gp(1:1,1:ng) , source=zero )
   !
   cv(1,1:nq) = cv_1p(1:nq)
   gp(1,1:ng) = gp_1p(1:ng)
@@ -259,8 +286,6 @@ continue
   gp_1p(1:ng) = gp(1,1:ng)
   !
   !$ACC END DATA
-  deallocate ( gp )
-  deallocate ( cv )
   !
 end subroutine update_transport_properties_1p
 !
@@ -306,11 +331,6 @@ subroutine update_transport_properties_sp(n1,n2,cv,gp)
   integer  :: n
   real(wp) :: Pr_inv,cp_divided_by_Pr
   !
-  !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: xi(:,:)
-  real(wp), allocatable :: rmui(:,:)
-  real(wp), allocatable :: rmci(:,:)
-  !
   !.. Local Parameters ..
   character(len=*), parameter :: pname = "update_transport_properties_sp"
   !
@@ -320,44 +340,61 @@ continue
   !
   if (ncs > 0) then
     !
-    allocate ( xi(n1:n2,1:ncs) , source=zero )
-    allocate ( rmui(n1:n2,1:ncs) , source=zero )
-    !$ACC DATA CREATE(xi,rmui)
+    ! Ensure persistent grow-only module workspaces have capacity >= n2
+    !
+    if (.not. allocated(xi_ws)) then
+      allocate ( xi_ws(1:n2,1:ncs) )
+    else if (size(xi_ws,1) < n2 .or. size(xi_ws,2) < ncs) then
+      deallocate ( xi_ws )
+      allocate ( xi_ws(1:n2,1:ncs) )
+    end if
+    !
+    if (.not. allocated(rmui_ws)) then
+      allocate ( rmui_ws(1:n2,1:ncs) )
+    else if (size(rmui_ws,1) < n2 .or. size(rmui_ws,2) < ncs) then
+      deallocate ( rmui_ws )
+      allocate ( rmui_ws(1:n2,1:ncs) )
+    end if
+    !
+    if (.not. allocated(phi_sum_ws)) then
+      allocate ( phi_sum_ws(1:n2,1:ncs) )
+    else if (size(phi_sum_ws,1) < n2 .or. size(phi_sum_ws,2) < ncs) then
+      deallocate ( phi_sum_ws )
+      allocate ( phi_sum_ws(1:n2,1:ncs) )
+    end if
     !
     ! 1. Compute the mole fraction of each species
     !
-    call compute_mole_fractions(n1,n2,cv,xi)
+    call compute_mole_fractions(n1,n2,cv,xi_ws)
     !
     ! 2. Compute the species molecular viscosities
     !
-    call compute_species_viscosities(n1,n2,gp(:,ntemp),rmui, &
+    call compute_species_viscosities(n1,n2,gp(:,ntemp),rmui_ws, &
                                      imodel=Transport_Model)
     !
     ! 3. Compute the mixture molecular viscosity
     !
-    call compute_mixture_viscosity(n1,n2,rmui,xi,gp(:,nvisc))
-    !
-    !$ACC EXIT DATA DELETE(rmui)
-    deallocate ( rmui )
+    call compute_mixture_viscosity(n1,n2,rmui_ws,xi_ws,phi_sum_ws,gp(:,nvisc))
     !
     ! 4. Compute the species molecular thermal conductivities if the
     !    mixture molecular thermal conductivity model requires them
     !
     if (cond_mix_model /= Constant_Prandtl_Model) then
       !
-      ! Allocate memory for the species molecular conductivity
+      ! Ensure persistent workspace for species molecular conductivity
       !
-      allocate ( rmci(n1:n2,1:ncs) , source=zero )
-      !$ACC ENTER DATA CREATE(rmci)
+      if (.not. allocated(rmci_ws)) then
+        allocate ( rmci_ws(1:n2,1:ncs) )
+      else if (size(rmci_ws,1) < n2 .or. size(rmci_ws,2) < ncs) then
+        deallocate ( rmci_ws )
+        allocate ( rmci_ws(1:n2,1:ncs) )
+      end if
       !
-      call compute_species_conductivities(n1,n2,gp(:,ntemp),rmci, &
+      call compute_species_conductivities(n1,n2,gp(:,ntemp),rmci_ws, &
                                           imodel=Transport_Model)
       !
-      call compute_mixture_conductivity(n1,n2,rmci,xi,gp(:,ncond), &
-                                        imodel=cond_mix_model)
-      !
-      !$ACC EXIT DATA DELETE(rmci)
-      deallocate ( rmci )
+      call compute_mixture_conductivity(n1,n2,rmci_ws,xi_ws,phi_sum_ws, &
+                                        gp(:,ncond),imodel=cond_mix_model)
       !
     else
       !
@@ -369,9 +406,6 @@ continue
       end do
       !
     end if
-    !
-    !$ACC EXIT DATA DELETE(xi)
-    deallocate ( xi )
     !
   else
     !
@@ -454,32 +488,24 @@ end subroutine compute_viscosity_cpg_1p
 !
 !###############################################################################
 !
-pure subroutine compute_mixture_viscosity(n1,n2,rmui,mole_frac,visc)
-  !
-  !.. Use Statements ..
-  use thermo_mod, only : wtmol
+pure subroutine compute_mixture_viscosity(n1,n2,rmui,mole_frac,phi_sum,visc)
   !
   !.. Formal Arguments ..
   integer,     intent(in) :: n1
   integer,     intent(in) :: n2
-  real(wp),    intent(in) :: rmui(n1:n2,1:ncs)
-  real(wp),    intent(in) :: mole_frac(n1:n2,1:ncs)
+  real(wp),    intent(in) :: rmui(:,:)
+  real(wp),    intent(in) :: mole_frac(:,:)
+  real(wp), intent(inout) :: phi_sum(:,:)
   real(wp), intent(inout) :: visc(:)
   !
   !.. Local Scalars ..
   integer  :: i,j,n
-  real(wp) :: val,rmw_ji,rrmw_ji,rmu_ij,phi_ij,denomi
-  !
-  !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: phi_sum(:,:)
+  real(wp) :: val,rrmw_ji,rmu_ij,phi_ij,denomi
   !
   !.. Local Parameters ..
   character(len=*), parameter :: pname = "compute_mixture_viscosity"
   !
 continue
-  !
-  allocate ( phi_sum(n1:n2,1:ncs) , source=zero )
-  !$ACC DATA CREATE(phi_sum)
   !
   ! Compute the mixture molecular viscosity
   !
@@ -488,7 +514,7 @@ continue
     visc(n) = zero
   end do
   !
-  !$ACC PARALLEL LOOP COLLAPSE(2) PRESENT(phi_sum,rmui,mole_frac,wtmol)
+  !$ACC PARALLEL LOOP COLLAPSE(2) PRESENT(phi_sum,rmui,mole_frac,wilke_rrmw,wilke_denomi)
   do i = 1,ncs
     do n = n1,n2
       !
@@ -503,10 +529,8 @@ continue
         !
         if (j /= i) then
           !
-          rmw_ji = wtmol(j) / wtmol(i)
-          rrmw_ji = sqrt(rmw_ji)
-          !
-          denomi = one / sqrt(eight+eight/rmw_ji)
+          rrmw_ji = wilke_rrmw(j,i)
+          denomi  = wilke_denomi(j,i)
           !
           rmu_ij = rmui(n,i) / rmui(n,j)
           phi_ij = ((one+sqrt(rmu_ij*rrmw_ji))**2) * denomi
@@ -531,33 +555,26 @@ continue
     visc(n) = val
   end do
   !
-  !$ACC END DATA
-  deallocate ( phi_sum )
-  !
 end subroutine compute_mixture_viscosity
 !
 !###############################################################################
 !
-pure subroutine compute_mixture_conductivity(n1,n2,rmci,mole_frac,cond,imodel)
-  !
-  !.. Use Statements ..
-  use thermo_mod, only : wtmol
+pure subroutine compute_mixture_conductivity(n1,n2,rmci,mole_frac,phi_sum, &
+                                             cond,imodel)
   !
   !.. Formal Arguments ..
   integer,     intent(in) :: n1
   integer,     intent(in) :: n2
-  real(wp),    intent(in) :: rmci(n1:n2,1:ncs)
-  real(wp),    intent(in) :: mole_frac(n1:n2,1:ncs)
+  real(wp),    intent(in) :: rmci(:,:)
+  real(wp),    intent(in) :: mole_frac(:,:)
+  real(wp), intent(inout) :: phi_sum(:,:)
   real(wp), intent(inout) :: cond(:)
   integer,     intent(in) :: imodel
   !
   !.. Local Scalars ..
   integer  :: i,j,n
   real(wp) :: val,sum_1,sum_2,denomi
-  real(wp) :: rmw_ji,rrmw_ji,rmc_ij,phi_ij
-  !
-  !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: phi_sum(:,:)
+  real(wp) :: rrmw_ji,rmc_ij,phi_ij
   !
   !.. Local Parameters ..
   character(len=*), parameter :: pname = "compute_mixture_conductivity"
@@ -573,10 +590,7 @@ continue
   !
   if (imodel == Wassiljewas_Formula) then
     !
-    allocate ( phi_sum(n1:n2,1:ncs) , source=zero )
-    !$ACC DATA CREATE(phi_sum)
-    !
-    !$ACC PARALLEL LOOP COLLAPSE(2) PRESENT(phi_sum,rmci,mole_frac,wtmol)
+    !$ACC PARALLEL LOOP COLLAPSE(2) PRESENT(phi_sum,rmci,mole_frac,wilke_rrmw,wilke_denomi)
     do i = 1,ncs
       do n = n1,n2
         !
@@ -591,10 +605,8 @@ continue
           !
           if (j /= i) then
             !
-            rmw_ji = wtmol(j) / wtmol(i)
-            rrmw_ji = sqrt(rmw_ji)
-            !
-            denomi = one / sqrt(eight+eight/rmw_ji)
+            rrmw_ji = wilke_rrmw(j,i)
+            denomi  = wilke_denomi(j,i)
             !
             rmc_ij = rmci(n,i) / rmci(n,j)
             phi_ij = ((one+sqrt(rmc_ij*rrmw_ji))**2) * denomi
@@ -618,9 +630,6 @@ continue
       end do
       cond(n) = val
     end do
-    !
-    !$ACC END DATA
-    deallocate ( phi_sum )
     !
   else
     !
@@ -651,54 +660,36 @@ pure subroutine compute_mole_fractions(n1,n2,cv,mole_frac)
   integer,     intent(in) :: n1
   integer,     intent(in) :: n2
   real(wp),    intent(in) :: cv(:,:)
-  real(wp), intent(inout) :: mole_frac(n1:n2,1:ncs)
+  real(wp), intent(inout) :: mole_frac(:,:)
   !
   !.. Local Scalars ..
   integer  :: i,n
-  real(wp) :: val
-  !
-  !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: inv_mole_sum(:)
+  real(wp) :: val,inv_val
   !
   !.. Local Parameters ..
   character(len=*), parameter :: pname = "compute_mole_fractions"
   !
 continue
   !
-  allocate ( inv_mole_sum(n1:n2) , source=zero )
-  !$ACC DATA CREATE(inv_mole_sum)
-  !
   ! NOTE: IT DOES NOT MATTER WHETHER THE SPECIES VALUES CONTAINED
   !       IN cv(:,1:ncs) ARE THE SPECIES DENSITIES OR THE SPECIES
   !       MASS FRACTIONS. EITHER WAY, THIS ALGORITHM WILL CORRECTLY
   !       COMPUTE THE MOLE FRACTIONS FOR THE GAS MIXTURE.
   !
-  !$ACC PARALLEL LOOP COLLAPSE(2) PRESENT(cv,wtmol,mole_frac)
-  do i = 1,ncs
-    do n = n1,n2
-      mole_frac(n,i) = (cv(n,i)/cv(n,nec)) / wtmol(i)
-    end do
-  end do
-  !
-  !$ACC PARALLEL LOOP PRESENT(mole_frac,inv_mole_sum)
+  !$ACC PARALLEL LOOP PRESENT(cv,wtmol,mole_frac)
   do n = n1,n2
     val = zero
     !$ACC LOOP SEQ REDUCTION(+:val)
     do i = 1,ncs
+      mole_frac(n,i) = (cv(n,i)/cv(n,nec)) / wtmol(i)
       val = val + mole_frac(n,i)
     end do
-    inv_mole_sum(n) = one/val
-  end do
-  !
-  !$ACC PARALLEL LOOP COLLAPSE(2) PRESENT(mole_frac,inv_mole_sum)
-  do i = 1,ncs
-    do n = n1,n2
-      mole_frac(n,i) = mole_frac(n,i) * inv_mole_sum(n)
+    inv_val = one / val
+    !$ACC LOOP SEQ
+    do i = 1,ncs
+      mole_frac(n,i) = mole_frac(n,i) * inv_val
     end do
   end do
-  !
-  !$ACC END DATA
-  deallocate ( inv_mole_sum )
   !
 end subroutine compute_mole_fractions
 !
@@ -714,7 +705,7 @@ pure subroutine compute_species_viscosities(n1,n2,t,rmui,imodel)
   integer,     intent(in) :: n1
   integer,     intent(in) :: n2
   real(wp),    intent(in) :: t(:)
-  real(wp), intent(inout) :: rmui(n1:n2,1:ncs)
+  real(wp), intent(inout) :: rmui(:,:)
   integer,     intent(in) :: imodel
   !
   !.. Local Scalars ..
@@ -759,13 +750,15 @@ continue
     !
     viscref_inv = chemkin_cgs_to_mks / rhoref / aref
     !
-    !$ACC PARALLEL LOOP COLLAPSE(2) PRESENT(visc_coef,t,rmui)
-    do i = 1,ncs
-      do n = n1,n2
-        !
-        tdim = max( t(n)*tref , visc_temp_min ) ! dimensional temperature
-        !
-        logt = log(tdim)
+    !$ACC PARALLEL LOOP PRESENT(visc_coef,t,rmui)
+    do n = n1,n2
+      !
+      tdim = max( t(n)*tref , visc_temp_min ) ! dimensional temperature
+      !
+      logt = log(tdim)
+      !
+      !$ACC LOOP SEQ
+      do i = 1,ncs
         !
         a1 = visc_coef(1,i) ! ChemKin coefficients.
         a2 = visc_coef(2,i) ! I have no idea what the dimensions of
@@ -825,7 +818,7 @@ pure subroutine compute_species_conductivities(n1,n2,t,rmci,imodel)
   integer,     intent(in) :: n1
   integer,     intent(in) :: n2
   real(wp),    intent(in) :: t(:)
-  real(wp), intent(inout) :: rmci(n1:n2,1:ncs)
+  real(wp), intent(inout) :: rmci(:,:)
   integer,     intent(in) :: imodel
   !
   !.. Local Scalars ..
@@ -868,13 +861,15 @@ continue
     !
     condref_inv = chemkin_cgs_to_mks * tref/(rhoref*aref*aref*aref)
     !
-    !$ACC PARALLEL LOOP COLLAPSE(2) PRESENT(cond_coef,t,rmci)
-    do i = 1,ncs
-      do n = n1,n2
-        !
-        tdim = max( t(n)*tref , cond_temp_min ) ! dimensional temperature
-        !
-        logt = log(tdim)
+    !$ACC PARALLEL LOOP PRESENT(cond_coef,t,rmci)
+    do n = n1,n2
+      !
+      tdim = max( t(n)*tref , cond_temp_min ) ! dimensional temperature
+      !
+      logt = log(tdim)
+      !
+      !$ACC LOOP SEQ
+      do i = 1,ncs
         !
         a1 = cond_coef(1,i) ! ChemKin coefficients.
         a2 = cond_coef(2,i) ! I have no idea what the dimensions of

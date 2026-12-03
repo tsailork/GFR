@@ -914,17 +914,14 @@ subroutine update_thermo_properties_1p(cv_1p,gp_1p,caller_name)
   !.. Optional Arguments ..
   character(len=*), optional, intent(in) :: caller_name
   !
-  !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: cv(:,:)
-  real(wp), allocatable :: gp(:,:)
+  !.. Local Arrays ..
+  real(wp) :: cv(1:1,1:nq)
+  real(wp) :: gp(1:1,1:ng)
   !
   !.. Local Parameters ..
   character(len=*), parameter :: pname = "update_thermo_properties_1p"
   !
 continue
-  !
-  allocate ( cv(1:1,1:nq) , source=zero )
-  allocate ( gp(1:1,1:ng) , source=zero )
   !
   cv(1,1:nq) = cv_1p(1:nq)
   gp(1,1:ng) = gp_1p(1:ng)
@@ -935,8 +932,6 @@ continue
   gp_1p(1:ng) = gp(1,1:ng)
   !
   !$ACC END DATA
-  deallocate ( gp )
-  deallocate ( cv )
   !
 end subroutine update_thermo_properties_1p
 !
@@ -1005,6 +1000,11 @@ continue
   !
   if (ncs > 0) then
     !
+#ifndef DISABLE_PURE
+    call pure_debug_timer(start_timer,"update_thermo_tpg_sp")
+    call update_thermo_tpg_sp(n1,n2,cv,gp)
+    call pure_debug_timer( stop_timer,"update_thermo_tpg_sp")
+#else
     call pure_debug_timer(start_timer,"update_mixture_density")
     call update_mixture_density(n1,n2,cv)
     call pure_debug_timer( stop_timer,"update_mixture_density")
@@ -1036,17 +1036,6 @@ continue
     !    NOTE: Currently, the gamma and pressure locations of gp respectively
     !          contain the mixture gas constant and the internal energy.
     !
-#ifndef DISABLE_PURE
-    call newton_solve_for_temperature(n1,n2,cv,gp(:,ngamm), &
-                                            gp(:,npres),gp(:,ntemp), &
-                                            gp(:,nenth),gp(:,ncp), &
-                                            num_newton_errors, &
-                                            max_newton_error, &
-                                            loc=loc, &
-                                            caller_name=caller_name, &
-                                            dim_t_upon_entry=true, &
-                                            nondim_t_upon_return=true)
-#else
     call impure_newton_solve_for_temperature(n1,n2,cv,gp(:,ngamm), &
                                                    gp(:,npres),gp(:,ntemp), &
                                                    gp(:,nenth),gp(:,ncp), &
@@ -1056,7 +1045,6 @@ continue
                                                    caller_name=caller_name, &
                                                    dim_t_upon_entry=true, &
                                                    nondim_t_upon_return=true)
-#endif
     !
     ! 5. Compute the static pressure
     !    NOTE: The gamma location of gp currently
@@ -1098,6 +1086,7 @@ continue
       end do
     end do
     call pure_debug_timer( stop_timer,"Convert SMF to species densities")
+#endif
     !
   else
     !
@@ -1113,6 +1102,175 @@ continue
   !
 end subroutine update_thermo_properties_sp
 !
+!###############################################################################
+!###############################################################################
+!###############################################################################
+!
+pure subroutine update_thermo_tpg_sp(n1,n2,cv,gp)
+  !
+  ! Fused pointwise thermally perfect gas (TPG) thermodynamic update.
+  ! Combines species density clamping/summation, mixture gas constant,
+  ! kinetic/internal energy, per-point early-exit Newton temperature solve,
+  ! static pressure, and mixture gamma in a single cache-resident loop
+  ! without destructive in-place cv divide/multiply round-trips or heap
+  ! allocations.
+  !
+  !.. Use Statements ..
+  use ovar, only : tref,tmin,tmax
+  use ovar, only : conv_temp
+  !
+  !.. Formal Arguments ..
+  integer,     intent(in) :: n1
+  integer,     intent(in) :: n2
+  real(wp), intent(inout) :: cv(:,:)
+  real(wp), intent(inout) :: gp(:,:)
+  !
+  !.. Local Scalars ..
+  integer  :: k,m,n,ni,nr
+  real(wp) :: tmin_nd,tmax_nd
+  real(wp) :: rho,rho_inv,rhom,rmix
+  real(wp) :: velx,vely,velz,q2,eint
+  real(wp) :: tn,hn,cpn,hi,cpi
+  real(wp) :: func,dfunc,dtemp,dterr
+  !
+  !.. Local Arrays ..
+  real(wp) :: y(1:ncs)
+  !
+  !.. Local Parameters ..
+  character(len=*), parameter :: pname = "update_thermo_tpg_sp"
+  integer,          parameter :: newton_iter = 20
+  !
+continue
+  !
+  nr = nme - nmb + 1
+  !
+  tmin_nd = tmin / tref
+  tmax_nd = tmax / tref
+  !
+  !$ACC PARALLEL LOOP PRESENT(cv,gp,rspec,enth_coef,cp_coef) PRIVATE(y)
+  do n = n1,n2
+    !
+    ! 1. Clamp species densities >= 0, accumulate mixture density, compute
+    !    species mass fractions in local stack array y(1:ncs), and compute Rmix.
+    !
+    rho = zero
+    do m = 1,ncs
+      rhom = max( cv(n,m) , zero )
+      cv(n,m) = rhom
+      rho = rho + rhom
+    end do
+    cv(n,nec) = rho
+    rho_inv = one / rho
+    !
+    rmix = zero
+    do m = 1,ncs
+      y(m) = cv(n,m) * rho_inv
+      rmix = rmix + rspec(m) * y(m)
+    end do
+    !
+    ! 2. Compute kinetic energy (0.5*q^2) and specific internal energy.
+    !
+    if (nr == 3) then
+      velx = cv(n,nmx) * rho_inv
+      vely = cv(n,nmy) * rho_inv
+      velz = cv(n,nmz) * rho_inv
+      q2 = velx*velx + vely*vely + velz*velz
+    else if (nr == 2) then
+      velx = cv(n,nmx) * rho_inv
+      vely = cv(n,nmy) * rho_inv
+      q2 = velx*velx + vely*vely
+    else
+      velx = cv(n,nmx) * rho_inv
+      q2 = velx*velx
+    end if
+    !
+    eint = cv(n,nee) * rho_inv - half*q2
+    !
+    ! 3. Per-point early-exit Newton iteration for static temperature.
+    !
+    tn = gp(n,ntemp)
+    if (tn < tmin_nd .or. tn > tmax_nd) tn = one
+    !
+    if (tn > temperature_high) then
+      ni = 2
+    else if (tn < temperature_low) then
+      ni = 0
+    else
+      ni = 1
+    end if
+    !
+    hn  = zero
+    cpn = zero
+    do m = 1,ncs
+      hi = enth_coef(6,ni,m) + &
+           tn*(enth_coef(1,ni,m) + &
+               tn*(enth_coef(2,ni,m) + &
+                   tn*(enth_coef(3,ni,m) + &
+                       tn*(enth_coef(4,ni,m) + &
+                           tn*(enth_coef(5,ni,m))))))
+      cpi = cp_coef(1,ni,m) + &
+            tn*(cp_coef(2,ni,m) + &
+                tn*(cp_coef(3,ni,m) + &
+                    tn*(cp_coef(4,ni,m) + &
+                        tn*(cp_coef(5,ni,m)))))
+      hn  = hn  + y(m)*hi
+      cpn = cpn + y(m)*cpi
+    end do
+    !
+    do k = 1,newton_iter
+      !
+      func  = hn - rmix*tn - eint
+      dfunc = cpn - rmix
+      dtemp = func / dfunc
+      !
+      tn = min( tmax_nd , max( tmin_nd , tn - dtemp ) )
+      !
+      dterr = abs(dtemp) / tn
+      !
+      if (tn > temperature_high) then
+        ni = 2
+      else if (tn < temperature_low) then
+        ni = 0
+      else
+        ni = 1
+      end if
+      !
+      hn  = zero
+      cpn = zero
+      do m = 1,ncs
+        hi = enth_coef(6,ni,m) + &
+             tn*(enth_coef(1,ni,m) + &
+                 tn*(enth_coef(2,ni,m) + &
+                     tn*(enth_coef(3,ni,m) + &
+                         tn*(enth_coef(4,ni,m) + &
+                             tn*(enth_coef(5,ni,m))))))
+        cpi = cp_coef(1,ni,m) + &
+              tn*(cp_coef(2,ni,m) + &
+                  tn*(cp_coef(3,ni,m) + &
+                      tn*(cp_coef(4,ni,m) + &
+                          tn*(cp_coef(5,ni,m)))))
+        hn  = hn  + y(m)*hi
+        cpn = cpn + y(m)*cpi
+      end do
+      !
+      if (dterr <= conv_temp) exit
+      !
+    end do
+    !
+    ! 4. Store updated thermodynamic properties.
+    !
+    gp(n,ntemp) = tn
+    gp(n,nenth) = hn
+    gp(n,ncp)   = cpn
+    gp(n,npres) = rho * rmix * tn
+    gp(n,ngamm) = cpn / (cpn - rmix)
+    !
+  end do
+  !
+end subroutine update_thermo_tpg_sp
+!
+!###############################################################################
+!###############################################################################
 !###############################################################################
 !
 #ifndef DISABLE_PURE
@@ -1503,10 +1661,11 @@ continue
   ! Reset the temperature to the reference temperature wherever
   ! the temperature is less-than tmin_nd or greater-than tmax_nd.
   !
-  where ( t(:) < tmin_nd ) t(:) = one
-  where ( t(:) > tmax_nd ) t(:) = one
+  do n = n1,n2
+    if (t(n) < tmin_nd .or. t(n) > tmax_nd) t(n) = one
+  end do
   !
-  allocate ( eint(1:size(t)) , source=zero )
+  allocate ( eint(1:n2) , source=zero )
   !
   call compute_internal_energy(n1,n2,cv,eint)
   !
@@ -1662,10 +1821,11 @@ continue
   ! Reset the temperature to the reference temperature wherever
   ! the temperature is less-than tmin_nd or greater-than tmax_nd.
   !
-  where ( t(:) < tmin_nd ) t(:) = one
-  where ( t(:) > tmax_nd ) t(:) = one
+  do n = n1,n2
+    if (t(n) < tmin_nd .or. t(n) > tmax_nd) t(n) = one
+  end do
   !
-  allocate ( eint(1:size(t)) , source=zero )
+  allocate ( eint(1:n2) , source=zero )
   !
   call debug_timer(start_timer,"compute_internal_energy")
   call compute_internal_energy(n1,n2,cv,eint)
