@@ -6165,6 +6165,8 @@ continue
 end subroutine write_parallel_cgns_time_ave_file
 !
 !###############################################################################
+!###############################################################################
+!###############################################################################
 !
 subroutine get_cgns_time_ave_variables(variable_list)
   !
@@ -6232,13 +6234,14 @@ subroutine get_cgns_time_ave_variables(variable_list)
   !
   ! AVAILABLE QUANTITIES TO OUTPUT AND ORDER IN WHICH THEY WILL BE OUTPUT
   !
-  character(len=*), parameter :: var_order(1:34) = ["Density            ", &
+  character(len=*), parameter :: var_order(1:35) = ["Density            ", &
                                                     "Momentum           ", &
                                                     "Velocity           ", &
                                                     "CylindricalVelocity", &
                                                     "Pressure           ", &
                                                     "Temperature        ", &
                                                     "SpeciesDensities   ", &
+                                                    "MassFractions      ", &
                                                     "P0                 ", &
                                                     "T0                 ", &
                                                     "uu                 ", &
@@ -6279,10 +6282,18 @@ continue
     call add_sol_variables(variable_list,default_list)
   end if
   !
-  ! Add species densities if using a gas mixture
+  ! Add species densities and mass fractions if using a gas mixture
   !
   if (ncs > 0) then
     call add_sol_variable(variable_list,"SpeciesDensities")
+    mass_frac_check: &
+    do m = 1,size(time_ave_variables)
+      varcheck = trim(adjustl(time_ave_variables(m)))
+      if (varcheck(1:1) == "Y") then
+        call add_sol_variable(variable_list,"MassFractions")
+        exit mass_frac_check
+      end if
+    end do mass_frac_check
   end if
  !!
  !! Add total temperature and pressure if in a moving reference frame
@@ -6367,6 +6378,8 @@ continue
   !
 end subroutine get_cgns_time_ave_variables
 !
+!###############################################################################
+!###############################################################################
 !###############################################################################
 !
 subroutine output_time_ave_variable(ifile_s,ibase_s,izone_s,isol_s,isvar_s, &
@@ -6554,6 +6567,8 @@ continue
         nv = nv + 1
         ivar_s = isvar_s(nv)
         !
+        vartmp(:) = zero
+        !
         write (tmp_var,'("$",i0)') m
         species_var = trim(adjustl(tmp_var)) ! F2003 AUTO-REALLOC
         !
@@ -6575,6 +6590,37 @@ continue
           end if
           !
         end do time_ave_variable_loop
+        !
+        call cgns_write_field_data
+        !
+      end do
+      !!}}}
+    case ("MassFractions") ! species mass fractions
+      !!{{{
+      do m = 1,ncs
+        !
+        nv = nv + 1
+        ivar_s = isvar_s(nv)
+        !
+        vartmp(:) = zero
+        !
+        write (tmp_var,'("Y",i3.3)') m
+        species_var = trim(adjustl(tmp_var)) ! F2003 AUTO-REALLOC
+        !
+        mass_frac_variable_loop: &
+        do l = 1,size(time_ave_variables)
+          ! F2003 AUTO-REALLOC
+          ta_var = trim(adjustl( time_ave_variables(l) ))
+          !
+          if (species_var == ta_var) then
+            !
+            call interpolate_for_output( uavesp(:,l) , vartmp )
+            !
+            exit mass_frac_variable_loop
+            !
+          end if
+          !
+        end do mass_frac_variable_loop
         !
         call cgns_write_field_data
         !
@@ -8042,6 +8088,8 @@ continue
 end subroutine write_parallel_cgns_timeave_data_file
 !
 !###############################################################################
+!###############################################################################
+!###############################################################################
 !
 subroutine create_time_ave_data_names(variable_list,variable_ref)
   !
@@ -8097,6 +8145,16 @@ continue
                "rho_" // trim(adjustl(species_name(m))) // &
                ")"
       ta_ref = ta_ref * rhoref
+      !
+    else if (tmp_var(1:1) == "Y") then
+      !
+      species_var = trim(adjustl(tmp_var(2:)))
+      read (species_var,'(i3)') m
+      !
+      ta_var = trim(adjustl(ta_var)) // &
+               "Y_" // trim(adjustl(species_name(m))) // &
+               ")"
+      ta_ref = one
       !
     else
       !

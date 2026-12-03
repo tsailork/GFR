@@ -27,6 +27,8 @@ module averaging_mod
 contains
 !
 !###############################################################################
+!###############################################################################
+!###############################################################################
 !
 subroutine initialize_time_ave()
   !
@@ -39,9 +41,9 @@ subroutine initialize_time_ave()
   use mrf_mod,     only : is_in_mrf
   !
   !.. Local Scalars ..
-  integer :: i,l,m,nv,nvar,ierr
+  integer :: i,l,m,isp,nv,nvar,ierr
   character(len=1)  :: ta_char,v1,v2,v3
-  character(len=4)  :: species_char
+  character(len=4)  :: species_char,ym_tag
   character(len=30) :: array_name
   !
   !.. Local Parameters ..
@@ -205,7 +207,9 @@ continue
       !
    !end if
     !
-    ! Add the species densities to the list of time averaged variables
+    ! Add the species partial densities ("$m", useful for Favre averages)
+    ! and instantaneous species mass fractions ("Ynnn", Reynolds averages)
+    ! to the list of time averaged variables
     !
     if (ncs > 0) then
       do m = 1,ncs
@@ -213,6 +217,12 @@ continue
         time_ave_variables = [ character(len=len(time_ave_variables)) :: &
                                time_ave_variables(:), &
                                trim(adjustl(species_char)) ]
+      end do
+      do m = 1,ncs
+        write (ym_tag,'("Y",i3.3)') m
+        time_ave_variables = [ character(len=len(time_ave_variables)) :: &
+                               time_ave_variables(:), &
+                               trim(adjustl(ym_tag)) ]
       end do
     end if
     !
@@ -247,7 +257,29 @@ continue
       nv = 1
       time_ave_var(m)%idx = init_array(nv,0)
       species_char = trim(adjustl(time_ave_variables(m)(2:)))
-      read (species_char,'(i3)') time_ave_var(m)%idx(nv)
+      read (species_char,'(i3)',iostat=ierr) isp
+      if (ierr /= 0 .or. isp < 1 .or. isp > ncs) then
+        write (error_message,97) trim(adjustl(time_ave_variables(m))), ncs
+        call stop_gfr(STOP_MPI,pname,__LINE__,__FILE__,error_message)
+      end if
+      time_ave_var(m)%idx(nv) = isp
+      !
+    else if (time_ave_variables(m)(1:1) == "Y") then
+      !
+      if (ncs < 1) then
+        write (error_message,98)
+        call stop_gfr(STOP_MPI,pname,__LINE__,__FILE__,error_message)
+      end if
+      !
+      nv = 1
+      time_ave_var(m)%idx = init_array(nv,0)
+      species_char = trim(adjustl(time_ave_variables(m)(2:)))
+      read (species_char,'(i3)',iostat=ierr) isp
+      if (ierr /= 0 .or. isp < 1 .or. isp > ncs) then
+        write (error_message,97) trim(adjustl(time_ave_variables(m))), ncs
+        call stop_gfr(STOP_MPI,pname,__LINE__,__FILE__,error_message)
+      end if
+      time_ave_var(m)%idx(nv) = nq + 7 + isp
       !
     else
       !
@@ -272,7 +304,7 @@ continue
           case ("z") ! spanwise velocity
             time_ave_var(m)%idx(l) = nmz
           case ("e") ! total energy
-            time_ave_var(m)%idx(l) = nee
+            time_ave_var(m)%idx(l) = nq+6
           case ("p") ! static pressure
             time_ave_var(m)%idx(l) = nee
           case ("t") ! static temperature
@@ -332,6 +364,11 @@ continue
   !
   1 format ("time_ave_var(",i0,")%idx")
   !
+  97 format ("INVALID SPECIES TIME-AVERAGED VARIABLE TAG '",a, &
+             "' FOR NCS = ",i0,"!")
+  98 format ("ONE OF THE TIME AVERAGED VARIABLES STARTS WITH 'Y' WHICH ", &
+             "INDICATES A SPECIES MASS FRACTION VARIABLE, BUT IT APPEARS ", &
+             "THE CURRENT SIMULATION IS NOT FOR A GAS MIXTURE (NCS < 1)!")
   99 format ("ONE OF THE TIME AVERAGED VARIABLES STARTS WITH '$' WHICH ", &
              "INDICATES A SPECIES DENSITY VARIABLE, BUT IT APPEARS THE ", &
              "CURRENT SIMULATION IS NOT FOR A GAS MIXTURE (NCS < 1)!")
@@ -385,6 +422,8 @@ continue
 end subroutine update_time_ave
 !
 !###############################################################################
+!###############################################################################
+!###############################################################################
 !
 subroutine update_time_ave_3d(a,b)
   !
@@ -408,7 +447,7 @@ subroutine update_time_ave_3d(a,b)
   real(wp) :: r,p,t,q2,a2,m2,total_cond
   !
   !.. Local Arrays ..
-  real(wp) :: ave_var(1:nq+5)
+  real(wp) :: ave_var(1:nq+7+ncs)
   !
   !.. Local Parameters ..
   character(len=*), parameter :: pname = "update_time_ave_3d"
@@ -423,6 +462,8 @@ continue
   nvar = size(time_ave_var)
   !
   call moving_ref_frame%get_rotation(x_r,y_r,z_r)
+  !
+  ave_var(:) = zero
   !
   do n = 1,n_solpts
     !
@@ -476,6 +517,7 @@ continue
     !
     if (ncs > 0) then
       ave_var(1:ncs) = usp(n,1:ncs)
+      ave_var(nq+7+1:nq+7+ncs) = usp(n,1:ncs)/r
     end if
     !
     ! Primitive variables
@@ -497,6 +539,10 @@ continue
     ave_var(nq+4) = p*(total_cond**gam_over_gm1)
     ! Total temperature
     ave_var(nq+5) = t*total_cond
+    ! Total energy (conserved)
+    ave_var(nq+6) = usp(n,nee)
+    ! Reserved slot
+    ave_var(nq+7) = zero
     !
     ! First, update the time-averaged conservative variables
     !
@@ -539,6 +585,8 @@ continue
 end subroutine update_time_ave_3d
 !
 !###############################################################################
+!###############################################################################
+!###############################################################################
 !
 subroutine update_time_ave_2d(a,b)
   !
@@ -560,7 +608,7 @@ subroutine update_time_ave_2d(a,b)
   real(wp) :: r,p,t,q2,a2,m2,total_cond
   !
   !.. Local Arrays ..
-  real(wp) :: ave_var(1:nq+5)
+  real(wp) :: ave_var(1:nq+7+ncs)
   !
   !.. Local Parameters ..
   character(len=*), parameter :: pname = "update_time_ave_2d"
@@ -573,6 +621,8 @@ continue
   gam_over_gm1 = gam/gm1
   !
   nvar = size(time_ave_var)
+  !
+  ave_var(:) = zero
   !
   do n = 1,n_solpts
     !
@@ -610,6 +660,7 @@ continue
     !
     if (ncs > 0) then
       ave_var(1:ncs) = usp(n,1:ncs)
+      ave_var(nq+7+1:nq+7+ncs) = usp(n,1:ncs)/r
     end if
     !
     ! Primitive variables
@@ -626,10 +677,14 @@ continue
     ! Azimuthal instantaneous velocity
     ave_var(nq+3) = ct*vy - st*vx
     !
-    ! Total temperature
-    ave_var(nq+4) = t*total_cond
     ! Total pressure
-    ave_var(nq+5) = p*(total_cond**gam_over_gm1)
+    ave_var(nq+4) = p*(total_cond**gam_over_gm1)
+    ! Total temperature
+    ave_var(nq+5) = t*total_cond
+    ! Total energy (conserved)
+    ave_var(nq+6) = usp(n,nee)
+    ! Reserved slot
+    ave_var(nq+7) = zero
     !
     if (ncs > 0) then
       !
@@ -672,24 +727,33 @@ continue
 end subroutine update_time_ave_2d
 !
 !###############################################################################
+!###############################################################################
+!###############################################################################
 !
 subroutine average_restart_files()
   !
   !.. Use Statements ..
+  use geomvar_mod,    only : nr,n_solpts
   use ovar,           only : restart_list_file,restart_file
   use ovar,           only : output_time_averaging,read_time_ave_restart
   use ovar,           only : ave_start_time,prev_ave_time
   use ovar,           only : time,itcur,tmrst,itrst
-  use flowvar_mod,    only : uavesp
+  use flowvar_mod,    only : usp,gpsp,uavesp
+  use thermo_mod,     only : update_thermo_properties
   use restart_mod,    only : read_restart_file,write_restart_file
   use restart_mod,    only : deallocate_solver_arrays
   use write_cgns_mod, only : write_parallel_cgns
   !
   !.. Local Scalars ..
-  integer :: ierr,io,m,n,np,nq
+  integer  :: i,ierr,io,k,m,n_files,np,nvar
+  real(wp) :: dt_k,t_prev,t_total,inv_t_total
   !
   character(len=150) :: fname
   character(len=150) :: text
+  !
+  !.. Local Allocatable Arrays ..
+  real(wp), allocatable :: u_prev(:,:)
+  real(wp), allocatable :: u_accum(:,:)
   !
   !.. Local Parameters ..
   character(len=*), parameter :: pname = "average_restart_files"
@@ -701,7 +765,8 @@ continue
   ! First deallocate unnecessary arrays that were allocated for the solver but
   ! wont be needed since execution will abort at the end of this subroutine
   !
-  call deallocate_solver_arrays(keep_usp=true,keep_gpsp=true)
+  call deallocate_solver_arrays(keep_usp=true,keep_gpsp=true, &
+                                keep_cgns_arrays=true)
   !
   ! Read in the list of restart files that will be averaged
   !
@@ -711,7 +776,7 @@ continue
                    iostat=ierr,iomsg=error_message)
   call io_error(pname,fname,1,__LINE__,__FILE__,ierr,error_message)
   !
-  n = 0
+  n_files = 0
   do
     read (io,1,iostat=ierr,iomsg=error_message) text
     if (ierr < 0) then
@@ -719,22 +784,28 @@ continue
     else if (ierr > 0) then
       call io_error(pname,fname,-1,__LINE__,__FILE__,ierr,error_message)
     else
-      n = n + 1
+      n_files = n_files + 1
     end if
   end do
   !
+  if (n_files < 1) then
+    close (io,iostat=ierr,iomsg=error_message)
+    write (error_message,9) trim(adjustl(fname))
+    call stop_gfr(stop_mpi,pname,__LINE__,__FILE__,error_message)
+  end if
+  !
   rewind (io)
   !
-  allocate ( restart_times(1:n) , source=zero , &
+  allocate ( restart_times(1:n_files) , source=zero , &
              stat=ierr , errmsg=error_message )
   call alloc_error(pname,"restart_times",1,__LINE__,__FILE__,ierr,error_message)
   !
-  allocate ( restart_file_list(1:n) , stat=ierr , errmsg=error_message )
+  allocate ( restart_file_list(1:n_files) , stat=ierr , errmsg=error_message )
   call alloc_error(pname,"restart_file_list",1,__LINE__,__FILE__, &
                    ierr,error_message)
   !
-  do n = 1,size(restart_file_list)
-    read (io,1,iostat=ierr,iomsg=error_message) restart_file_list(n)
+  do k = 1,n_files
+    read (io,1,iostat=ierr,iomsg=error_message) restart_file_list(k)
     call io_error(pname,fname,-1,__LINE__,__FILE__,ierr,error_message)
   end do
   !
@@ -750,6 +821,8 @@ continue
   end if
   !
   call read_restart_file
+  call update_thermo_properties(1,n_solpts,usp,gpsp, &
+                                loc="cell",caller_name=pname)
   !
   time = tmrst
   itcur = itrst
@@ -760,38 +833,92 @@ continue
   !
   if (mypnum == glb_root) write (iout,3)
   !
+  ! initialize_time_ave evaluates snapshot #1 into uavesp (a=0, b=1)
+  !
   call initialize_time_ave
   !
-  ! Initialize uavesp to zero
-  !
-  np = size(uavesp,dim=1)
-  nq = size(uavesp,dim=2)
-  !$ACC PARALLEL LOOP COLLAPSE(2) PRESENT(uavesp)
-  do m = 1,nq
-    do n = 1,np
-      uavesp(n,m) = zero
+  if (n_files > 1) then
+    !
+    ! Perform exact trapezoidal time-interval weighting across snapshots 1..N:
+    !   u_ave = (1 / (t_N - t_1)) * sum_{k=2..N} 0.5 * (t_k - t_{k-1}) * (u_{k-1} + u_k)
+    !
+    np   = size(uavesp,dim=1)
+    nvar = size(uavesp,dim=2)
+    !
+    allocate ( u_prev(1:np,1:nvar) , stat=ierr , errmsg=error_message )
+    call alloc_error(pname,"u_prev",1,__LINE__,__FILE__,ierr,error_message)
+    !
+    allocate ( u_accum(1:np,1:nvar) , source=zero , &
+               stat=ierr , errmsg=error_message )
+    call alloc_error(pname,"u_accum",1,__LINE__,__FILE__,ierr,error_message)
+    !
+    do m = 1,nvar
+      do i = 1,np
+        u_prev(i,m) = uavesp(i,m)
+      end do
     end do
-  end do
-  !
-  do n = 2,size(restart_file_list)
     !
-    restart_file = trim(adjustl(restart_file_list(n)))
+    t_prev  = time
+    t_total = zero
     !
-    if (mypnum == glb_root) then
-      write (iout,4) trim(adjustl(restart_file))
+    do k = 2,n_files
+      !
+      restart_file = trim(adjustl(restart_file_list(k)))
+      !
+      if (mypnum == glb_root) then
+        write (iout,4) trim(adjustl(restart_file))
+      end if
+      !
+      call read_restart_file
+      call update_thermo_properties(1,n_solpts,usp,gpsp, &
+                                    loc="cell",caller_name=pname)
+      !
+      time = tmrst
+      itcur = itrst
+      !
+      restart_times(k) = time
+      !
+      dt_k = time - t_prev
+      call mpi_bcast(dt_k,1_int_mpi,mpi_flttyp,glb_root,MPI_COMM_WORLD,mpierr)
+      !
+      if (mypnum == glb_root) write (iout,5)
+      if (nr == 3) then
+        call update_time_ave_3d(zero,one)
+      else if (nr == 2) then
+        call update_time_ave_2d(zero,one)
+      end if
+      !
+      do m = 1,nvar
+        do i = 1,np
+          u_accum(i,m) = u_accum(i,m) + half*dt_k*(u_prev(i,m) + uavesp(i,m))
+          u_prev(i,m)  = uavesp(i,m)
+        end do
+      end do
+      !
+      t_total = t_total + dt_k
+      t_prev  = time
+      !
+    end do
+    !
+    if (t_total > zero) then
+      inv_t_total = one / t_total
+      do m = 1,nvar
+        do i = 1,np
+          uavesp(i,m) = u_accum(i,m) * inv_t_total
+        end do
+      end do
+    else
+      if (mypnum == glb_root) write (iout,10) t_total
     end if
+    !$ACC UPDATE DEVICE(uavesp)
     !
-    call read_restart_file
+    deallocate ( u_accum , stat=ierr , errmsg=error_message )
+    call alloc_error(pname,"u_accum",2,__LINE__,__FILE__,ierr,error_message)
     !
-    time = tmrst
-    itcur = itrst
+    deallocate ( u_prev , stat=ierr , errmsg=error_message )
+    call alloc_error(pname,"u_prev",2,__LINE__,__FILE__,ierr,error_message)
     !
-    restart_times(n) = time
-    !
-    if (mypnum == glb_root) write (iout,5)
-    call update_time_ave
-    !
-  end do
+  end if
   !
   output_time_averaging = true
   !
@@ -818,9 +945,14 @@ continue
             "THE LIST OF RESTART FILES!")
   7 format (/,4x,"Calling write_restart_file from ",a)
   8 format (/,4x,"Calling write_parallel_cgns from ",a)
+  9 format ("RESTART LIST FILE '",a,"' CONTAINS NO RESTART FILES TO AVERAGE!")
+  10 format (/,4x,"WARNING: Total restart averaging time interval is ", &
+               es14.6," <= 0; skipping trapezoidal normalization.")
   !
 end subroutine average_restart_files
 !
+!###############################################################################
+!###############################################################################
 !###############################################################################
 !
 end module averaging_mod
