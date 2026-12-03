@@ -43,6 +43,13 @@ module filter_mod
     ! sponge : filter matrix to use as a stronger limiter
     !          for cells that are in a sponge region
     type(matrix), allocatable :: sponge
+    ! has_f1d : true when the exponential filter is verified separable as
+    !           F_1D^{\otimes d} (tensor-product Quad/Hexa elements)
+    logical(lk) :: has_f1d = fals
+    ! n1d : number of 1D solution points (P+1) for separable 1D filter
+    integer :: n1d = 0
+    ! f1d : 1D nodal modal filter matrix F_1D = V_1D * diag(sigma_1D) * V_1D^{-1}
+    real(wp), allocatable :: f1d(:,:)
   end type filter_t
   !
   ! filter : filter matrices for all combinations of cell geometry and
@@ -154,6 +161,18 @@ continue
         call create_exp_filter_matrix(this_geom,this_order, &
                        Filter_Option,Filter_etac,Filter_Order,Filter_alpha, &
                        global_filt,filter(this_geom,this_order)%exponential%mat)
+        !
+        ! Construct and verify separable 1D tensor-product filter matrix
+        ! F_1D = V_1D * diag(sigma_1D) * V_1D^{-1} for Quad/Hexa elements
+        !
+        if (Filter_Option > Filter_Option__Off .and. &
+            Filter_Option /= Filter_Option__ModalSum .and. &
+            (this_geom == Geom_Quad .or. this_geom == Geom_Hexa)) then
+          call init_separable_1d_filter(this_geom,this_order, &
+                         Filter_alpha,Filter_etac,Filter_Order, &
+                         filter(this_geom,this_order)%exponential%mat, &
+                         filter(this_geom,this_order))
+        end if
         !
 #ifdef SPECIAL_OUTPUT_SPARSITY
         ! Output the sparsity if requested
@@ -421,7 +440,7 @@ subroutine filter_usp_3d(usp)
   real(wp), intent(inout) :: usp(:,:)
   !
   !.. Local Scalars ..
-  integer  :: i,k,n,nc,np,n0
+  integer  :: i,k,n,nc,np,n0,n1d
   integer  :: this_geom,this_order
   real(wp) :: a,filt_ec,filt_mx,filt_my,filt_mz,filt_ee
   !
@@ -447,49 +466,71 @@ continue
     this_geom = cell(nc)%geom   ! geometry of this cell
     this_order = cell(nc)%order ! order of this cell
     !
-    ! Save the current, unfiltered solution into the unfiltered_usp array.
-    !
-    !$ACC LOOP VECTOR
-    do n = 1,np
-      unfiltered_usp(n,nec) = usp(n0+n,nec)
-      unfiltered_usp(n,nmx) = usp(n0+n,nmx)
-      unfiltered_usp(n,nmy) = usp(n0+n,nmy)
-      unfiltered_usp(n,nmz) = usp(n0+n,nmz)
-      unfiltered_usp(n,nee) = usp(n0+n,nee)
-    end do
-    !
-    ! Filter the solution and save it back into the usp array.
-    !
-    !$ACC LOOP VECTOR
-    do n = 1,np
+    if (filter(this_geom,this_order)%has_f1d .and. &
+        this_geom == Geom_Hexa) then
       !
-      filt_ec = zero
-      filt_mx = zero
-      filt_my = zero
-      filt_mz = zero
-      filt_ee = zero
+      ! Separable 3-pass 1D sum-factorized contraction on Hexa elements
       !
-      do i = filter(this_geom,this_order)%exponential%col_ptr(n)+1, &
-             filter(this_geom,this_order)%exponential%col_ptr(n+1)
+      n1d = filter(this_geom,this_order)%n1d
+      !
+      call apply_f1d_hexa(n1d,filter(this_geom,this_order)%f1d, &
+                          usp(n0+1:n0+np,nec))
+      call apply_f1d_hexa(n1d,filter(this_geom,this_order)%f1d, &
+                          usp(n0+1:n0+np,nmx))
+      call apply_f1d_hexa(n1d,filter(this_geom,this_order)%f1d, &
+                          usp(n0+1:n0+np,nmy))
+      call apply_f1d_hexa(n1d,filter(this_geom,this_order)%f1d, &
+                          usp(n0+1:n0+np,nmz))
+      call apply_f1d_hexa(n1d,filter(this_geom,this_order)%f1d, &
+                          usp(n0+1:n0+np,nee))
+      !
+    else
+      !
+      ! Save the current, unfiltered solution into the unfiltered_usp array.
+      !
+      !$ACC LOOP VECTOR
+      do n = 1,np
+        unfiltered_usp(n,nec) = usp(n0+n,nec)
+        unfiltered_usp(n,nmx) = usp(n0+n,nmx)
+        unfiltered_usp(n,nmy) = usp(n0+n,nmy)
+        unfiltered_usp(n,nmz) = usp(n0+n,nmz)
+        unfiltered_usp(n,nee) = usp(n0+n,nee)
+      end do
+      !
+      ! Filter the solution and save it back into the usp array.
+      !
+      !$ACC LOOP VECTOR
+      do n = 1,np
         !
-        k = filter(this_geom,this_order)%exponential%col_idx(i)
-        a = filter(this_geom,this_order)%exponential%col_val(i)
+        filt_ec = zero
+        filt_mx = zero
+        filt_my = zero
+        filt_mz = zero
+        filt_ee = zero
         !
-        filt_ec = filt_ec + a * unfiltered_usp(k,nec)
-        filt_mx = filt_mx + a * unfiltered_usp(k,nmx)
-        filt_my = filt_my + a * unfiltered_usp(k,nmy)
-        filt_mz = filt_mz + a * unfiltered_usp(k,nmz)
-        filt_ee = filt_ee + a * unfiltered_usp(k,nee)
+        do i = filter(this_geom,this_order)%exponential%col_ptr(n)+1, &
+               filter(this_geom,this_order)%exponential%col_ptr(n+1)
+          !
+          k = filter(this_geom,this_order)%exponential%col_idx(i)
+          a = filter(this_geom,this_order)%exponential%col_val(i)
+          !
+          filt_ec = filt_ec + a * unfiltered_usp(k,nec)
+          filt_mx = filt_mx + a * unfiltered_usp(k,nmx)
+          filt_my = filt_my + a * unfiltered_usp(k,nmy)
+          filt_mz = filt_mz + a * unfiltered_usp(k,nmz)
+          filt_ee = filt_ee + a * unfiltered_usp(k,nee)
+          !
+        end do
+        !
+        usp(n0+n,nec) = filt_ec
+        usp(n0+n,nmx) = filt_mx
+        usp(n0+n,nmy) = filt_my
+        usp(n0+n,nmz) = filt_mz
+        usp(n0+n,nee) = filt_ee
         !
       end do
       !
-      usp(n0+n,nec) = filt_ec
-      usp(n0+n,nmx) = filt_mx
-      usp(n0+n,nmy) = filt_my
-      usp(n0+n,nmz) = filt_mz
-      usp(n0+n,nee) = filt_ee
-      !
-    end do
+    end if
     !
   end do
   !
@@ -510,7 +551,7 @@ subroutine filter_usp_2d(usp)
   real(wp), intent(inout) :: usp(:,:)
   !
   !.. Local Scalars ..
-  integer  :: i,k,n,nc,np,n0
+  integer  :: i,k,n,nc,np,n0,n1d
   integer  :: this_geom,this_order
   real(wp) :: a,filt_ec,filt_mx,filt_my,filt_ee
   !
@@ -536,45 +577,65 @@ continue
     this_geom = cell(nc)%geom   ! geometry of this cell
     this_order = cell(nc)%order ! order of this cell
     !
-    ! Save the current, unfiltered solution into the unfiltered_usp array.
-    !
-    !$ACC LOOP VECTOR
-    do n = 1,np
-      unfiltered_usp(n,nec) = usp(n0+n,nec)
-      unfiltered_usp(n,nmx) = usp(n0+n,nmx)
-      unfiltered_usp(n,nmy) = usp(n0+n,nmy)
-      unfiltered_usp(n,nee) = usp(n0+n,nee)
-    end do
-    !
-    ! Filter the solution and save it back into the usp array.
-    !
-    !$ACC LOOP VECTOR
-    do n = 1,np
+    if (filter(this_geom,this_order)%has_f1d .and. &
+        this_geom == Geom_Quad) then
       !
-      filt_ec = zero
-      filt_mx = zero
-      filt_my = zero
-      filt_ee = zero
+      ! Separable 2-pass 1D sum-factorized contraction on Quad elements
       !
-      do i = filter(this_geom,this_order)%exponential%col_ptr(n)+1, &
-             filter(this_geom,this_order)%exponential%col_ptr(n+1)
+      n1d = filter(this_geom,this_order)%n1d
+      !
+      call apply_f1d_quad(n1d,filter(this_geom,this_order)%f1d, &
+                          usp(n0+1:n0+np,nec))
+      call apply_f1d_quad(n1d,filter(this_geom,this_order)%f1d, &
+                          usp(n0+1:n0+np,nmx))
+      call apply_f1d_quad(n1d,filter(this_geom,this_order)%f1d, &
+                          usp(n0+1:n0+np,nmy))
+      call apply_f1d_quad(n1d,filter(this_geom,this_order)%f1d, &
+                          usp(n0+1:n0+np,nee))
+      !
+    else
+      !
+      ! Save the current, unfiltered solution into the unfiltered_usp array.
+      !
+      !$ACC LOOP VECTOR
+      do n = 1,np
+        unfiltered_usp(n,nec) = usp(n0+n,nec)
+        unfiltered_usp(n,nmx) = usp(n0+n,nmx)
+        unfiltered_usp(n,nmy) = usp(n0+n,nmy)
+        unfiltered_usp(n,nee) = usp(n0+n,nee)
+      end do
+      !
+      ! Filter the solution and save it back into the usp array.
+      !
+      !$ACC LOOP VECTOR
+      do n = 1,np
         !
-        k = filter(this_geom,this_order)%exponential%col_idx(i)
-        a = filter(this_geom,this_order)%exponential%col_val(i)
+        filt_ec = zero
+        filt_mx = zero
+        filt_my = zero
+        filt_ee = zero
         !
-        filt_ec = filt_ec + a * unfiltered_usp(k,nec)
-        filt_mx = filt_mx + a * unfiltered_usp(k,nmx)
-        filt_my = filt_my + a * unfiltered_usp(k,nmy)
-        filt_ee = filt_ee + a * unfiltered_usp(k,nee)
+        do i = filter(this_geom,this_order)%exponential%col_ptr(n)+1, &
+               filter(this_geom,this_order)%exponential%col_ptr(n+1)
+          !
+          k = filter(this_geom,this_order)%exponential%col_idx(i)
+          a = filter(this_geom,this_order)%exponential%col_val(i)
+          !
+          filt_ec = filt_ec + a * unfiltered_usp(k,nec)
+          filt_mx = filt_mx + a * unfiltered_usp(k,nmx)
+          filt_my = filt_my + a * unfiltered_usp(k,nmy)
+          filt_ee = filt_ee + a * unfiltered_usp(k,nee)
+          !
+        end do
+        !
+        usp(n0+n,nec) = filt_ec
+        usp(n0+n,nmx) = filt_mx
+        usp(n0+n,nmy) = filt_my
+        usp(n0+n,nee) = filt_ee
         !
       end do
       !
-      usp(n0+n,nec) = filt_ec
-      usp(n0+n,nmx) = filt_mx
-      usp(n0+n,nmy) = filt_my
-      usp(n0+n,nee) = filt_ee
-      !
-    end do
+    end if
     !
   end do
   !
@@ -679,7 +740,7 @@ subroutine filter_usp_nd(mbeg,mend,usp)
   real(wp), intent(inout) :: usp(:,:)
   !
   !.. Local Scalars ..
-  integer  :: i,k,m,n,nc,np,n0,n1,n2
+  integer  :: i,k,m,n,nc,np,n0,n1,n2,n1d
   integer  :: this_geom,this_order
   real(wp) :: a,val
   !
@@ -705,37 +766,65 @@ continue
     this_geom = cell(nc)%geom   ! geometry of this cell
     this_order = cell(nc)%order ! order of this cell
     !
-    ! Save the current, unfiltered solution into the unfiltered_usp array.
-    !
-    !$ACC LOOP VECTOR COLLAPSE(2)
-    do m = mbeg,mend
-      do n = 1,np
-        unfiltered_usp(n,m) = usp(n0+n,m)
+    if (filter(this_geom,this_order)%has_f1d .and. &
+        this_geom == Geom_Hexa) then
+      !
+      ! Separable 3-pass 1D sum-factorized contraction on Hexa elements
+      !
+      n1d = filter(this_geom,this_order)%n1d
+      !
+      do m = mbeg,mend
+        call apply_f1d_hexa(n1d,filter(this_geom,this_order)%f1d, &
+                            usp(n0+1:n0+np,m))
       end do
-    end do
-    !
-    ! Filter the solution and save it back into the usp array.
-    !
-    !$ACC LOOP VECTOR COLLAPSE(2)
-    do m = mbeg,mend
-      do n = 1,np
-        !
-        val = zero
-        !
-        do i = filter(this_geom,this_order)%exponential%col_ptr(n)+1, &
-               filter(this_geom,this_order)%exponential%col_ptr(n+1)
+      !
+    else if (filter(this_geom,this_order)%has_f1d .and. &
+             this_geom == Geom_Quad) then
+      !
+      ! Separable 2-pass 1D sum-factorized contraction on Quad elements
+      !
+      n1d = filter(this_geom,this_order)%n1d
+      !
+      do m = mbeg,mend
+        call apply_f1d_quad(n1d,filter(this_geom,this_order)%f1d, &
+                            usp(n0+1:n0+np,m))
+      end do
+      !
+    else
+      !
+      ! Save the current, unfiltered solution into the unfiltered_usp array.
+      !
+      !$ACC LOOP VECTOR COLLAPSE(2)
+      do m = mbeg,mend
+        do n = 1,np
+          unfiltered_usp(n,m) = usp(n0+n,m)
+        end do
+      end do
+      !
+      ! Filter the solution and save it back into the usp array.
+      !
+      !$ACC LOOP VECTOR COLLAPSE(2)
+      do m = mbeg,mend
+        do n = 1,np
           !
-          k = filter(this_geom,this_order)%exponential%col_idx(i)
-          a = filter(this_geom,this_order)%exponential%col_val(i)
+          val = zero
           !
-          val = val + a * unfiltered_usp(k,m)
+          do i = filter(this_geom,this_order)%exponential%col_ptr(n)+1, &
+                 filter(this_geom,this_order)%exponential%col_ptr(n+1)
+            !
+            k = filter(this_geom,this_order)%exponential%col_idx(i)
+            a = filter(this_geom,this_order)%exponential%col_val(i)
+            !
+            val = val + a * unfiltered_usp(k,m)
+            !
+          end do
+          !
+          usp(n0+n,m) = val
           !
         end do
-        !
-        usp(n0+n,m) = val
-        !
       end do
-    end do
+      !
+    end if
     !
   end do
   !
@@ -752,6 +841,283 @@ continue
   !
 end subroutine filter_usp_nd
 !
+!###############################################################################
+!###############################################################################
+!###############################################################################
+!
+#ifndef DISABLE_PURE
+pure &
+#endif
+subroutine apply_f1d_hexa(n1d,f1d,u)
+  !$ACC ROUTINE SEQ
+  !
+  ! Apply separable 3D tensor-product modal filter via 3-pass sum factorization:
+  !   u_out(ni,nj,nk) = sum_{kk,kj,ki} f1d(ni,ki) f1d(nj,kj) f1d(nk,kk) u(ki,kj,kk)
+  !
+  !.. Formal Arguments ..
+  integer,  intent(in)    :: n1d
+  real(wp), intent(in)    :: f1d(1:n1d,1:n1d)
+  real(wp), intent(inout) :: u(1:n1d,1:n1d,1:n1d)
+  !
+  !.. Local Scalars ..
+  integer  :: ni,nj,nk,ki,kj,kk
+  real(wp) :: fval,uval
+  !
+  !.. Local Arrays ..
+  real(wp) :: t1(1:n1d,1:n1d,1:n1d)
+  real(wp) :: t2(1:n1d,1:n1d,1:n1d)
+  !
+continue
+  !
+  ! Pass 1: contract along xi (index 1)
+  !
+  do kk = 1,n1d
+    do kj = 1,n1d
+      do ni = 1,n1d
+        t1(ni,kj,kk) = zero
+      end do
+      do ki = 1,n1d
+        uval = u(ki,kj,kk)
+        do ni = 1,n1d
+          t1(ni,kj,kk) = t1(ni,kj,kk) + f1d(ni,ki) * uval
+        end do
+      end do
+    end do
+  end do
+  !
+  ! Pass 2: contract along eta (index 2)
+  !
+  do kk = 1,n1d
+    do nj = 1,n1d
+      do ni = 1,n1d
+        t2(ni,nj,kk) = zero
+      end do
+      do kj = 1,n1d
+        fval = f1d(nj,kj)
+        do ni = 1,n1d
+          t2(ni,nj,kk) = t2(ni,nj,kk) + fval * t1(ni,kj,kk)
+        end do
+      end do
+    end do
+  end do
+  !
+  ! Pass 3: contract along zeta (index 3)
+  !
+  do nk = 1,n1d
+    do nj = 1,n1d
+      do ni = 1,n1d
+        u(ni,nj,nk) = zero
+      end do
+    end do
+    do kk = 1,n1d
+      fval = f1d(nk,kk)
+      do nj = 1,n1d
+        do ni = 1,n1d
+          u(ni,nj,nk) = u(ni,nj,nk) + fval * t2(ni,nj,kk)
+        end do
+      end do
+    end do
+  end do
+  !
+end subroutine apply_f1d_hexa
+!
+!###############################################################################
+!###############################################################################
+!###############################################################################
+!
+#ifndef DISABLE_PURE
+pure &
+#endif
+subroutine apply_f1d_quad(n1d,f1d,u)
+  !$ACC ROUTINE SEQ
+  !
+  ! Apply separable 2D tensor-product modal filter via 2-pass sum factorization:
+  !   u_out(ni,nj) = sum_{kj,ki} f1d(ni,ki) f1d(nj,kj) u(ki,kj)
+  !
+  !.. Formal Arguments ..
+  integer,  intent(in)    :: n1d
+  real(wp), intent(in)    :: f1d(1:n1d,1:n1d)
+  real(wp), intent(inout) :: u(1:n1d,1:n1d)
+  !
+  !.. Local Scalars ..
+  integer  :: ni,nj,ki,kj
+  real(wp) :: fval,uval
+  !
+  !.. Local Arrays ..
+  real(wp) :: t1(1:n1d,1:n1d)
+  !
+continue
+  !
+  ! Pass 1: contract along xi (index 1)
+  !
+  do kj = 1,n1d
+    do ni = 1,n1d
+      t1(ni,kj) = zero
+    end do
+    do ki = 1,n1d
+      uval = u(ki,kj)
+      do ni = 1,n1d
+        t1(ni,kj) = t1(ni,kj) + f1d(ni,ki) * uval
+      end do
+    end do
+  end do
+  !
+  ! Pass 2: contract along eta (index 2)
+  !
+  do nj = 1,n1d
+    do ni = 1,n1d
+      u(ni,nj) = zero
+    end do
+    do kj = 1,n1d
+      fval = f1d(nj,kj)
+      do ni = 1,n1d
+        u(ni,nj) = u(ni,nj) + fval * t1(ni,kj)
+      end do
+    end do
+  end do
+  !
+end subroutine apply_f1d_quad
+!
+!###############################################################################
+!###############################################################################
+!###############################################################################
+!
+subroutine init_separable_1d_filter(geom,p,alpha,etac,s,fmat,filt_entry)
+  !
+  ! Construct 1D modal filter matrix F_1D = V_1D * diag(sigma_1D) * V_1D^{-1}
+  ! for tensor-product Quad/Hexa elements and verify to machine precision
+  ! (max |F_1D^{\otimes d} - F_full| <= 1e-13) before enabling has_f1d.
+  !
+  !.. Use Statements ..
+  use vandermonde_mod, only : Compute_Basis_Matrix, Vandermonde_Inverse
+  !
+  !.. Formal Arguments ..
+  integer,       intent(in)    :: geom
+  integer,       intent(in)    :: p
+  real(wp),      intent(in)    :: alpha
+  real(wp),      intent(in)    :: etac
+  integer,       intent(in)    :: s
+  real(wp),      intent(in)    :: fmat(:,:)
+  type(filter_t), intent(inout) :: filt_entry
+  !
+  !.. Local Scalars ..
+  integer  :: i,j,n1d,nsp,ierr
+  integer  :: ni,nj,nk,ki,kj,kk,row,col
+  real(wp) :: f_j,f_k,f_jk,err,max_err
+  !
+  !.. Local Allocatable Arrays ..
+  real(wp), allocatable :: sigma_1d(:)
+  real(wp), allocatable :: v1d(:,:)
+  real(wp), allocatable :: v1d_inv(:,:)
+  real(wp), allocatable :: tmp(:,:)
+  real(wp), allocatable :: f1d_loc(:,:)
+  !
+  !.. Local Parameters ..
+  real(wp), parameter :: tol_f1d = 1.0e-13_wp
+  character(len=*), parameter :: pname = "init_separable_1d_filter"
+  !
+continue
+  !
+  filt_entry%has_f1d = fals
+  filt_entry%n1d = 0
+  !
+  n1d = p + 1
+  nsp = size(fmat,dim=1)
+  !
+  if (size(fmat,dim=2) /= nsp) return
+  if (geom == Geom_Quad) then
+    if (nsp /= n1d*n1d) return
+  else if (geom == Geom_Hexa) then
+    if (nsp /= n1d*n1d*n1d) return
+  else
+    return
+  end if
+  !
+  ! Compute 1D modal filter weights and 1D Vandermonde operators
+  !
+  sigma_1d = get_1D_exp_filter_coef(p,alpha,etac,s) ! F2003 AUTO-REALLOC
+  v1d      = Compute_Basis_Matrix(Geom_Edge,p)      ! F2003 AUTO-REALLOC
+  v1d_inv  = Vandermonde_Inverse(v1d)               ! F2003 AUTO-REALLOC
+  !
+  allocate ( tmp(1:n1d,1:n1d), f1d_loc(1:n1d,1:n1d), &
+             stat=ierr, errmsg=error_message )
+  call alloc_error(pname,"f1d_loc",1,__LINE__,__FILE__,ierr,error_message)
+  !
+  do j = 1,n1d
+    do i = 1,n1d
+      tmp(i,j) = v1d(i,j) * sigma_1d(j)
+    end do
+  end do
+  !
+  f1d_loc(:,:) = matmul(tmp,v1d_inv)
+  !
+  ! Mandatory self-check: verify max |F_1D^{\otimes d} - F_full| <= 1e-13
+  !
+  max_err = zero
+  !
+  if (geom == Geom_Quad) then
+    !
+    do kj = 1,n1d
+      do ki = 1,n1d
+        col = n1d*(kj-1) + ki
+        do nj = 1,n1d
+          f_j = f1d_loc(nj,kj)
+          do ni = 1,n1d
+            row = n1d*(nj-1) + ni
+            err = abs(f1d_loc(ni,ki)*f_j - fmat(row,col))
+            if (err > max_err) max_err = err
+          end do
+        end do
+      end do
+    end do
+    !
+  else if (geom == Geom_Hexa) then
+    !
+    do kk = 1,n1d
+      do kj = 1,n1d
+        do ki = 1,n1d
+          col = n1d*n1d*(kk-1) + n1d*(kj-1) + ki
+          do nk = 1,n1d
+            f_k = f1d_loc(nk,kk)
+            do nj = 1,n1d
+              f_jk = f1d_loc(nj,kj) * f_k
+              do ni = 1,n1d
+                row = n1d*n1d*(nk-1) + n1d*(nj-1) + ni
+                err = abs(f1d_loc(ni,ki)*f_jk - fmat(row,col))
+                if (err > max_err) max_err = err
+              end do
+            end do
+          end do
+        end do
+      end do
+    end do
+    !
+  end if
+  !
+  if (max_err <= tol_f1d) then
+    filt_entry%n1d = n1d
+    call move_alloc(from=f1d_loc, to=filt_entry%f1d)
+    filt_entry%has_f1d = true
+    if (mypnum == glb_root) then
+      write (iout,100) trim(adjustl(Geom_Name(geom))), p, max_err
+    end if
+  else
+    filt_entry%has_f1d = fals
+    filt_entry%n1d = 0
+    if (mypnum == glb_root) then
+      write (iout,101) trim(adjustl(Geom_Name(geom))), p, max_err
+    end if
+  end if
+  !
+  100 format (" Separable 1D modal filter enabled for ",a," P",i0, &
+              " (max |F_1D^d - F_full| = ",es10.3,")")
+  101 format (" Separable 1D modal filter fallback to dense for ",a," P",i0, &
+              " (max |F_1D^d - F_full| = ",es10.3," > 1e-13)")
+  !
+end subroutine init_separable_1d_filter
+!
+!###############################################################################
+!###############################################################################
 !###############################################################################
 !
 function get_1D_exp_filter_coef(p,alpha,etac,s) result(return_value)
@@ -2358,6 +2724,17 @@ continue
             m2 = ubound(filter(i,j)%sponge%col_val,dim=1)
             !$ACC ENTER DATA COPYIN(filter(i,j)%sponge%col_val(m1:m2))
           end if
+        end if
+        !
+        !---------------------------------------------------------------
+        !
+        if (allocated(filter(i,j)%f1d)) then
+          !$ACC ENTER DATA COPYIN(filter(i,j)%f1d)
+          m1 = lbound(filter(i,j)%f1d,dim=1)
+          m2 = ubound(filter(i,j)%f1d,dim=1)
+          n1 = lbound(filter(i,j)%f1d,dim=2)
+          n2 = ubound(filter(i,j)%f1d,dim=2)
+          !$ACC ENTER DATA COPYIN(filter(i,j)%f1d(m1:m2,n1:n2))
         end if
         !
         !---------------------------------------------------------------
