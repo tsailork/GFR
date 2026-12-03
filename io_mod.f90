@@ -57,6 +57,7 @@ subroutine read_input_file(input_mode)
   use nml_base_mod, only : get_namelist_version_from_file
   use nml_base_mod, only : set_NML_textcase
   use nml_base_mod, only : set_NML_mode,NMLmode_WriteDefaults
+  use ovar,         only : chem_limit_temp,chem_limit_pres
   !
   !.. Formal Arguments ..
   integer, intent(in) :: input_mode
@@ -324,6 +325,17 @@ continue
   !
   call check_nml_input_data(input_mode)
   call check_for_bad_number(__LINE__,__FILE__)
+  !
+  if (mypnum == glb_root) then
+    if (chem_limit_temp > zero .or. chem_limit_pres > zero) then
+      write (iout,'(/,a)') "******************************************************************"
+      write (iout,'(a)')   "  WARNING: Artificial chemistry rate-boost controls are ACTIVE!"
+      write (iout,'(a,es14.6,a)') "    Chem_Limit_Temp = ", chem_limit_temp, " [K]"
+      write (iout,'(a,es14.6,a)') "    Chem_Limit_Pres = ", chem_limit_pres, " [Pa]"
+      write (iout,'(a)')   "  Results are NON-PHYSICAL; set both to 0.0 for physical kinetics."
+      write (iout,'(a,/)') "******************************************************************"
+    end if
+  end if
   !
   call debug_timer(leaving_procedure,pname)
   !

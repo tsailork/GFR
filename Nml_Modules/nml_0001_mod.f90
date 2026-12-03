@@ -80,7 +80,8 @@ module nml_0001_mod
   use ovar, only : jet_init_func
   use ovar, only : governing_equations
   use ovar, only : moving_ref_frame
-  use ovar, only : disable_chemical_reactions, semi_implicit_chemistry
+  use ovar, only : disable_chemical_reactions, semi_implicit_chemistry, &
+                   chem_limit_temp, chem_limit_pres
   use ovar, only : traceback_unconverged_newton_temps
   use ovar, only : ignition_method
   use ovar, only : ignition_start_timestep
@@ -1109,6 +1110,7 @@ subroutine ionml_input()
   namelist / input / moving_ref_frame
   ! CHEMICAL REACTION SOURCE TERMS
   namelist / input / disable_chemical_reactions, semi_implicit_chemistry, &
+                     chem_limit_temp, chem_limit_pres, &
                      traceback_unconverged_newton_temps
   !
   ! IGNITION CONTROL SOURCE TERMS
@@ -1670,6 +1672,10 @@ continue
                 disable_chemical_reactions         , fals                   )
       call set('Semi_Implicit_Chemistry           ',                        &
                 semi_implicit_chemistry            , 0                      )
+      call set('Chem_Limit_Temp                   ',                        &
+                chem_limit_temp                    , zero                   )
+      call set('Chem_Limit_Pres                   ',                        &
+                chem_limit_pres                    , zero                   )
       call set('Traceback_Unconverged_Newton_Temps',                        &
                 traceback_unconverged_newton_temps , fals                   )
       !}}}
