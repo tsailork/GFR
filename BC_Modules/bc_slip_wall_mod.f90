@@ -357,6 +357,7 @@ subroutine get_bc_slip_wall_gradient_3d(n1,n2,facenrm,dpvdx,face_dcvdx)
   integer  :: m,n
   real(wp) :: ds,rnx,rny,rnz,unx,uny,unz
   real(wp) :: drdn,dudn,dvdn,dwdn,dtdn,dsdn
+  real(wp) :: nt_g_x,nt_g_y,nt_g_z,nt_g_n
   real(wp) :: reflect_const
   !
 continue
@@ -375,26 +376,33 @@ continue
     unz = rnz/ds
     !
     drdn = dpvdx(n,1,nec)*unx + dpvdx(n,2,nec)*uny + dpvdx(n,3,nec)*unz
-    dudn = dpvdx(n,1,nmx)*unx + dpvdx(n,2,nmx)*uny + dpvdx(n,3,nmx)*unz
-    dvdn = dpvdx(n,1,nmy)*unx + dpvdx(n,2,nmy)*uny + dpvdx(n,3,nmy)*unz
-    dwdn = dpvdx(n,1,nmz)*unx + dpvdx(n,2,nmz)*uny + dpvdx(n,3,nmz)*unz
     dtdn = dpvdx(n,1,nee)*unx + dpvdx(n,2,nee)*uny + dpvdx(n,3,nee)*unz
+    !
+    dudn   = dpvdx(n,1,nmx)*unx + dpvdx(n,2,nmx)*uny + dpvdx(n,3,nmx)*unz
+    dvdn   = dpvdx(n,1,nmy)*unx + dpvdx(n,2,nmy)*uny + dpvdx(n,3,nmy)*unz
+    dwdn   = dpvdx(n,1,nmz)*unx + dpvdx(n,2,nmz)*uny + dpvdx(n,3,nmz)*unz
+    nt_g_x = unx*dpvdx(n,1,nmx) + uny*dpvdx(n,1,nmy) + unz*dpvdx(n,1,nmz)
+    nt_g_y = unx*dpvdx(n,2,nmx) + uny*dpvdx(n,2,nmy) + unz*dpvdx(n,2,nmz)
+    nt_g_z = unx*dpvdx(n,3,nmx) + uny*dpvdx(n,3,nmy) + unz*dpvdx(n,3,nmz)
+    nt_g_n = unx*dudn + uny*dvdn + unz*dwdn
     !
     face_dcvdx(n,1,nec) = dpvdx(n,1,nec) - reflect_const*unx*drdn
     face_dcvdx(n,2,nec) = dpvdx(n,2,nec) - reflect_const*uny*drdn
     face_dcvdx(n,3,nec) = dpvdx(n,3,nec) - reflect_const*unz*drdn
     !
-    face_dcvdx(n,1,nmx) = dpvdx(n,1,nmx) - reflect_const*unx*dudn
-    face_dcvdx(n,2,nmx) = dpvdx(n,2,nmx) - reflect_const*uny*dudn
-    face_dcvdx(n,3,nmx) = dpvdx(n,3,nmx) - reflect_const*unz*dudn
+    ! Symmetric rank-2 tensor projection:
+    !   G_sym = G - c_ref * ( n*(n^T*G) + (G*n)*n^T - 2*(n^T*G*n)*n*n^T )
+    face_dcvdx(n,1,nmx) = dpvdx(n,1,nmx) - reflect_const*(unx*nt_g_x + dudn*unx - two*nt_g_n*unx*unx)
+    face_dcvdx(n,2,nmx) = dpvdx(n,2,nmx) - reflect_const*(unx*nt_g_y + dudn*uny - two*nt_g_n*unx*uny)
+    face_dcvdx(n,3,nmx) = dpvdx(n,3,nmx) - reflect_const*(unx*nt_g_z + dudn*unz - two*nt_g_n*unx*unz)
     !
-    face_dcvdx(n,1,nmy) = dpvdx(n,1,nmy) - reflect_const*unx*dvdn
-    face_dcvdx(n,2,nmy) = dpvdx(n,2,nmy) - reflect_const*uny*dvdn
-    face_dcvdx(n,3,nmy) = dpvdx(n,3,nmy) - reflect_const*unz*dvdn
+    face_dcvdx(n,1,nmy) = dpvdx(n,1,nmy) - reflect_const*(uny*nt_g_x + dvdn*unx - two*nt_g_n*uny*unx)
+    face_dcvdx(n,2,nmy) = dpvdx(n,2,nmy) - reflect_const*(uny*nt_g_y + dvdn*uny - two*nt_g_n*uny*uny)
+    face_dcvdx(n,3,nmy) = dpvdx(n,3,nmy) - reflect_const*(uny*nt_g_z + dvdn*unz - two*nt_g_n*uny*unz)
     !
-    face_dcvdx(n,1,nmz) = dpvdx(n,1,nmz) - reflect_const*unx*dwdn
-    face_dcvdx(n,2,nmz) = dpvdx(n,2,nmz) - reflect_const*uny*dwdn
-    face_dcvdx(n,3,nmz) = dpvdx(n,3,nmz) - reflect_const*unz*dwdn
+    face_dcvdx(n,1,nmz) = dpvdx(n,1,nmz) - reflect_const*(unz*nt_g_x + dwdn*unx - two*nt_g_n*unz*unx)
+    face_dcvdx(n,2,nmz) = dpvdx(n,2,nmz) - reflect_const*(unz*nt_g_y + dwdn*uny - two*nt_g_n*unz*uny)
+    face_dcvdx(n,3,nmz) = dpvdx(n,3,nmz) - reflect_const*(unz*nt_g_z + dwdn*unz - two*nt_g_n*unz*unz)
     !
     face_dcvdx(n,1,nee) = dpvdx(n,1,nee) - reflect_const*unx*dtdn
     face_dcvdx(n,2,nee) = dpvdx(n,2,nee) - reflect_const*uny*dtdn
@@ -459,6 +467,7 @@ subroutine get_bc_slip_wall_gradient_2d(n1,n2,facenrm,dpvdx,face_dcvdx)
   integer  :: m,n
   real(wp) :: ds,rnx,rny,unx,uny
   real(wp) :: drdn,dudn,dvdn,dtdn,dsdn
+  real(wp) :: nt_g_x,nt_g_y,nt_g_n
   real(wp) :: reflect_const
   !
 continue
@@ -475,18 +484,22 @@ continue
     uny = rny/ds
     !
     drdn = dpvdx(n,1,nec)*unx + dpvdx(n,2,nec)*uny
-    dudn = dpvdx(n,1,nmx)*unx + dpvdx(n,2,nmx)*uny
-    dvdn = dpvdx(n,1,nmy)*unx + dpvdx(n,2,nmy)*uny
     dtdn = dpvdx(n,1,nee)*unx + dpvdx(n,2,nee)*uny
+    !
+    dudn   = dpvdx(n,1,nmx)*unx + dpvdx(n,2,nmx)*uny
+    dvdn   = dpvdx(n,1,nmy)*unx + dpvdx(n,2,nmy)*uny
+    nt_g_x = unx*dpvdx(n,1,nmx) + uny*dpvdx(n,1,nmy)
+    nt_g_y = unx*dpvdx(n,2,nmx) + uny*dpvdx(n,2,nmy)
+    nt_g_n = unx*dudn + uny*dvdn
     !
     face_dcvdx(n,1,nec) = dpvdx(n,1,nec) - reflect_const*unx*drdn
     face_dcvdx(n,2,nec) = dpvdx(n,2,nec) - reflect_const*uny*drdn
     !
-    face_dcvdx(n,1,nmx) = dpvdx(n,1,nmx) - reflect_const*unx*dudn
-    face_dcvdx(n,2,nmx) = dpvdx(n,2,nmx) - reflect_const*uny*dudn
+    face_dcvdx(n,1,nmx) = dpvdx(n,1,nmx) - reflect_const*(unx*nt_g_x + dudn*unx - two*nt_g_n*unx*unx)
+    face_dcvdx(n,2,nmx) = dpvdx(n,2,nmx) - reflect_const*(unx*nt_g_y + dudn*uny - two*nt_g_n*unx*uny)
     !
-    face_dcvdx(n,1,nmy) = dpvdx(n,1,nmy) - reflect_const*unx*dvdn
-    face_dcvdx(n,2,nmy) = dpvdx(n,2,nmy) - reflect_const*uny*dvdn
+    face_dcvdx(n,1,nmy) = dpvdx(n,1,nmy) - reflect_const*(uny*nt_g_x + dvdn*unx - two*nt_g_n*uny*unx)
+    face_dcvdx(n,2,nmy) = dpvdx(n,2,nmy) - reflect_const*(uny*nt_g_y + dvdn*uny - two*nt_g_n*uny*uny)
     !
     face_dcvdx(n,1,nee) = dpvdx(n,1,nee) - reflect_const*unx*dtdn
     face_dcvdx(n,2,nee) = dpvdx(n,2,nee) - reflect_const*uny*dtdn
