@@ -286,10 +286,11 @@ ifeq "$(COMPFAMILY)" "intel"
   #------------------------------------------------------------
   FPPFLAG     := -fpp
   MODFLAG     := -module
-  OMPFLAG     := -qopenmp
-  REALLOCFLAG := -assume realloc_lhs -assume fpe_summary
-  TRACEFLAG   := -traceback -g -assume nobuffered_stdout
-  CMPFLAGS    := -DSPECIAL_FOR_INTEL
+  OMPFLAG       := -qopenmp
+  REALLOCFLAG   := -assume realloc_lhs -assume fpe_summary
+  NOREALLOCFLAG := -nostandard-realloc-lhs -assume fpe_summary
+  TRACEFLAG     := -traceback -g -assume nobuffered_stdout
+  CMPFLAGS      := -DSPECIAL_FOR_INTEL
   #------------------------------------------------------------
   DBGFLAG := -check all -debug all -ftrapuv \
 	     -fpe0 -fpe-all=0 -fp-stack-check \
@@ -314,12 +315,13 @@ ifeq "$(COMPFAMILY)" "intel"
 else ifeq "$(COMPFAMILY)" "oneapi"
   # Intel OneAPI compiler (ifx) flags
   #------------------------------------------------------------
-  FPPFLAG     := -fpp
-  MODFLAG     := -module
-  OMPFLAG     := -qopenmp
-  REALLOCFLAG := -assume realloc_lhs -assume fpe_summary
-  TRACEFLAG   := -traceback -g -assume nobuffered_stdout
-  CMPFLAGS    := -DSPECIAL_FOR_INTEL
+  FPPFLAG       := -fpp
+  MODFLAG       := -module
+  OMPFLAG       := -qopenmp
+  REALLOCFLAG   := -assume realloc_lhs -assume fpe_summary
+  NOREALLOCFLAG := -nostandard-realloc-lhs -assume fpe_summary
+  TRACEFLAG     := -traceback -g -assume nobuffered_stdout
+  CMPFLAGS      := -DSPECIAL_FOR_INTEL
   #------------------------------------------------------------
   DBGFLAG := -check all,nouninit -debug all -ftrapuv \
 	     -fpe0 -fpe-all=0 -diag-disable=10182
@@ -394,12 +396,13 @@ else ifeq "$(COMPFAMILY)" "cray"
 else ifeq "$(COMPFAMILY)" "gnu"
   # GNU compiler (gfortran) flags
   #------------------------------------------------------------
-  FPPFLAG     := -cpp
-  MODFLAG     := -J
-  OMPFLAG     := -fopenmp
-  REALLOCFLAG := -frealloc-lhs
-  TRACEFLAG   := -fbacktrace -g
-  CMPFLAGS    := -DSPECIAL_FOR_GNU -DDISABLE_DTIO -fallow-argument-mismatch -ffree-line-length-none
+  FPPFLAG       := -cpp
+  MODFLAG       := -J
+  OMPFLAG       := -fopenmp
+  REALLOCFLAG   := -frealloc-lhs
+  NOREALLOCFLAG := -fno-realloc-lhs
+  TRACEFLAG     := -fbacktrace -g
+  CMPFLAGS      := -DSPECIAL_FOR_GNU -DDISABLE_DTIO -fallow-argument-mismatch -ffree-line-length-none
   #------------------------------------------------------------
   DBGFLAG := -fcheck=all -Wall -Wextra -Wuninitialized
   #------------------------------------------------------------
@@ -438,6 +441,24 @@ else ifeq "$(COMPFAMILY)" "nvidia"
   HOSTOPT   := $(OPTFLAGS) -tp=native
 endif
 #===============================================================================
+
+################################################################################
+# Per-object disable of F2003 LHS auto-reallocation on audited hot solver objects
+# NOTE: dt_mod.o is excluded until dt_mod.f90:442 (dt_cell = init_array(...))
+#       is converted from F2003 auto-reallocation to explicit allocation.
+################################################################################
+HOT_NOREALLOC_OBJS := $(OBJDIR)/rhs_mod.o \
+                      $(OBJDIR)/invs_flux_mod.o \
+                      $(OBJDIR)/upwind_flux_mod.o \
+                      $(OBJDIR)/visc_flux_mod.o \
+                      $(OBJDIR)/transport_mod.o \
+                      $(OBJDIR)/positivity_mod.o \
+                      $(OBJDIR)/erk_mod.o \
+                      $(OBJDIR)/cell_ave_mod.o
+
+ifneq "$(NOREALLOCFLAG)" ""
+  $(HOT_NOREALLOC_OBJS): private REALLOCFLAG = $(NOREALLOCFLAG)
+endif
 
 ##############################################################
 ###  Variable definitions for some common system commands  ###
