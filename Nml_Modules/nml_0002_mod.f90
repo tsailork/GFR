@@ -1778,6 +1778,8 @@ subroutine ionml_chemistry()
   !.. Use Statements ..
   use ovar,    only :        disable_chemical_reactions         , &
                              semi_implicit_chemistry            , &
+                             chem_limit_temp                    , &
+                             chem_limit_pres                    , &
                              ignition_method                    , &
                              ignition_start_timestep            , &
                              ignition_duration                  , &
@@ -1793,7 +1795,9 @@ subroutine ionml_chemistry()
   !
   ! CHEMICAL REACTION SOURCE TERMS
   namelist / nml_chemistry / disable_chemical_reactions         , &
-                             semi_implicit_chemistry
+                             semi_implicit_chemistry            , &
+                             chem_limit_temp                    , &
+                             chem_limit_pres
                             !reactions_start_iter
   !
   ! IGNITION CONTROL SOURCE TERMS
@@ -1830,6 +1834,10 @@ continue
                 disable_chemical_reactions         , fals                 )
       call set('Semi_Implicit_Chemistry           ',                      &
                 semi_implicit_chemistry            , 0                    )
+      call set('Chem_Limit_Temp                   ',                      &
+                chem_limit_temp                    , zero                 )
+      call set('Chem_Limit_Pres                   ',                      &
+                chem_limit_pres                    , zero                 )
       call set('Ignition_Method                   ',                      &
                 Ignition_Method                    , IGN_OFF              )
       call set('Ignition_Start_Timestep           ',                      &

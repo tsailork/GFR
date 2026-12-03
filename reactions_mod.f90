@@ -922,6 +922,8 @@ subroutine compute_wdot(iter)
   !.. Use Statements ..
   use ovar,        only : itestcase,itcur
   use ovar,        only : semi_implicit_chemistry
+  use ovar,        only : chem_limit_temp,chem_limit_pres,tref,rhoref,aref
+  use eqn_idx_mod, only : npres
   use geomvar_mod, only : n_solpts
   use flowvar_mod, only : usp,gpsp,residual
   !
@@ -931,7 +933,8 @@ subroutine compute_wdot(iter)
   integer, intent(in) :: iter
   !
   !.. Local Scalars ..
-  integer :: n1,n2
+  integer  :: n1,n2,n
+  real(wp) :: p_dim,t_floor_nd
   !
   !.. Local Allocatable Arrays ..
   real(wp), allocatable :: react_temp(:)
@@ -960,6 +963,21 @@ continue
                                       react_temp,sc_pscale, &
                                       reactant_species_list, &
                                       product_species_list)
+    !
+    ! Optional user-controlled reaction temperature floor / pressure scaling
+    ! (both default to 0.0 = unmodified physical kinetics)
+    if (chem_limit_temp > zero) then
+      t_floor_nd = chem_limit_temp / tref
+      do n = n1,n2
+        if (react_temp(n) < t_floor_nd) react_temp(n) = t_floor_nd
+      end do
+    end if
+    if (chem_limit_pres > zero) then
+      do n = n1,n2
+        p_dim = gpsp(n,npres) * rhoref * aref * aref
+        sc_pscale(n) = max(sc_pscale(n), chem_limit_pres / max(p_dim, eps12))
+      end do
+    end if
     !
     if (abs(itestcase) == CH4_3D_Diffusion_Flame .or. &
         abs(itestcase) == CH4_Flame_Speed_Test) then
@@ -1650,7 +1668,7 @@ subroutine compute_C2H4_hardcoded_wdot(n1,n2,cv,react_temp,sc_pscale,residual)
   !
   ! .. Local Scalars ..
   integer  :: ir,m,n,np
-  real(wp) :: val,log_a,expnt,tpwr,rulog,tactiv
+  real(wp) :: val,log_a,expnt,tpwr,rulog,patlog,tactiv
   real(wp) :: temp,logt,tbe,pscale
   real(wp) :: qf,qb,dgibrt,prdctf,prdctb
   real(wp) :: scO2,scH2,scCO,scH2O,scCO2,scC2H4,scN2
@@ -1671,7 +1689,8 @@ continue
   !
   np = size(cv,dim=1)
   !
-  rulog = log(runivl)
+  rulog  = log(runivl)
+  patlog = log(101.325_wp) ! 1 atm in mJ/cm^3 matching runivl [mJ/(K*mol)] & sc [mol/cm^3]
   !
   val = dens_cgs_to_si  / (rhoref*aref)
   !
@@ -1715,7 +1734,7 @@ continue
     !=========================================================================
     !=========================================================================
     !
-    !    REACTION 1:  C2H4 + O2 <=> 2CO + 2H2
+    !    REACTION 1:  C2H4 + O2 <=> 2CO + 2H2   (Delta_nu = +2)
     !
     !-------------------------------------------------------------------------
     !
@@ -1729,10 +1748,10 @@ continue
     qf = exp( min(exp_lim,expnt) )
     !
     ! Compute the backwards reaction rate coefficient
-    ! using an equilibrium assumption
+    ! using an equilibrium assumption: Kc = Kp * (Ru*T/p_atm)^(-Delta_nu)
     !
     dgibrt = (gibrt(n,nC2H4) + gibrt(n,nO2)) - two*(gibrt(n,nCO) + gibrt(n,nH2))
-    qb = exp( min(exp_lim,expnt+dgibrt) )
+    qb = exp( min(exp_lim,expnt + dgibrt + two*(rulog + logt - patlog)) )
     !
     ! Calculate the species source terms
     !
@@ -1747,7 +1766,7 @@ continue
     !=========================================================================
     !=========================================================================
     !
-    !    REACTION 2:  2CO + O2 <=> 2CO2
+    !    REACTION 2:  2CO + O2 <=> 2CO2         (Delta_nu = -1)
     !
     !-------------------------------------------------------------------------
     !
@@ -1764,7 +1783,7 @@ continue
     ! using an equilibrium assumption
     !
     dgibrt = (two*gibrt(n,nCO) + gibrt(n,nO2)) - (two*gibrt(n,nCO2))
-    qb = exp( min(exp_lim,expnt+dgibrt) )
+    qb = exp( min(exp_lim,expnt + dgibrt - (rulog + logt - patlog)) )
     !
     ! Calculate the species source terms
     !
@@ -1777,7 +1796,7 @@ continue
     !=========================================================================
     !=========================================================================
     !
-    !    REACTION 3:  2H2 + O2 <=> 2H2O
+    !    REACTION 3:  2H2 + O2 <=> 2H2O         (Delta_nu = -1)
     !
     !-------------------------------------------------------------------------
     !
@@ -1794,7 +1813,7 @@ continue
     ! using an equilibrium assumption
     !
     dgibrt = (two*gibrt(n,nH2) + gibrt(n,nO2)) - (two*gibrt(n,nH2O))
-    qb = exp( min(exp_lim,expnt+dgibrt) )
+    qb = exp( min(exp_lim,expnt + dgibrt - (rulog + logt - patlog)) )
     !
     ! Calculate the species source terms
     !

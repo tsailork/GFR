@@ -569,6 +569,8 @@ module ovar
   ! CHEMICAL REACTION SOURCE TERMS
   logical(lk), public, save :: disable_chemical_reactions         = fals
   integer,     public, save :: semi_implicit_chemistry            = 0
+  real(wp),    public, save :: chem_limit_temp                    = zero ! [K] (0 = physical kinetics)
+  real(wp),    public, save :: chem_limit_pres                    = zero ! [Pa] (0 = physical kinetics)
   logical(lk), public, save :: traceback_unconverged_newton_temps = fals
  !integer,     public, save :: reactions_start_iter               = 0
   !
