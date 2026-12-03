@@ -2067,6 +2067,8 @@ continue
       n = n + nmarker
     else if (trim(variable_names(l)) == "EntropyLimiterStrength") then
       n = n + nmarker
+    else if (trim(variable_names(l)) == "EntropyJumpMarker") then
+      n = n + nmarker
     else if (trim(variable_names(l)) == "EntropyLimit") then
       n = n + nmarker
     else if (trim(variable_names(l)) == "TimeMetrics") then
@@ -2417,6 +2419,15 @@ continue
         call cgns_write_field_header(n,varname,ifld(n),__LINE__,__FILE__)
       end do
       !
+    else if (trim(variable_names(k)) == "EntropyJumpMarker") then
+      !
+      do imarker = 1, nmarker
+        n = n + 1
+        varname = trim(variable_names(k))
+        if ( imarker > 1 ) write(varname,'(a,i2.2)') trim(varname),imarker
+        call cgns_write_field_header(n,varname,ifld(n),__LINE__,__FILE__)
+      end do
+      !
     else if (trim(variable_names(k)) == "EntropyLimit") then
       !
       n = n + 1
@@ -2690,6 +2701,7 @@ subroutine output_variable(ifile_s,ibase_s,izone_s,isol_s,isvar_s, &
   use flowvar_mod,         only : marker,scaled_marker,nmarker
   use flowvar_mod,         only : positivity_limiter_theta
   use flowvar_mod,         only : entropy_limiter_strength
+  use flowvar_mod,         only : entropy_jump_marker
   !
   use cell_ave_mod,       only : compute_cell_ave_var
   use advection_js_mod,   only : advection_js_exact_solution
@@ -4975,6 +4987,52 @@ continue
       end if
       !
       !!}}}
+    case ("EntropyJumpMarker")
+      !!{{{
+      allocate ( vartmp_at_sp(1:n_solpts) , source=zero , &
+                 stat=ierr , errmsg=error_message )
+      call alloc_error(pname,"vartmp_at_sp",1,__LINE__,__FILE__, &
+                       ierr,error_message)
+      !
+      ! Allocate entropy_jump_marker with zeros if it has yet to be computed
+      !
+      array_was_not_allocated = fals
+      if (.not. allocated(entropy_jump_marker)) then
+        allocate ( entropy_jump_marker(1:ncell,1:nmarker) , source=zero , &
+                   stat=ierr , errmsg=error_message )
+        call alloc_error(pname,"entropy_jump_marker",1,__LINE__,__FILE__, &
+                         ierr,error_message)
+        array_was_not_allocated = true
+      end if
+      !
+      do imarker = 1, nmarker
+        nv = nv + 1
+        ivar_s = isvar_s(nv)
+        !
+        do nc = 1,ncell
+          n0 = cell(nc)%beg_sp - 1
+          np = cell(nc)%end_sp - n0
+          do n = 1,np
+            vartmp_at_sp(n0+n) = entropy_jump_marker(nc,imarker)
+          end do
+        end do
+        !
+        call interpolate_for_output( vartmp_at_sp , vartmp )
+        !
+        call cgns_write_field_data
+      end do
+      !
+      ! Deallocate entropy_jump_marker if it was not originally
+      ! allocated when this case construct was entered.
+      !
+      if (array_was_not_allocated) then
+        deallocate ( entropy_jump_marker , &
+                   stat=ierr , errmsg=error_message )
+        call alloc_error(pname,"entropy_jump_marker",2,__LINE__,__FILE__, &
+                         ierr,error_message)
+      end if
+      !
+      !!}}}
     case ("EntropyLimit")
       !!{{{
       allocate ( vartmp_at_sp(1:n_solpts) , source=zero , &
@@ -5367,7 +5425,7 @@ subroutine get_cgns_sol_variables(variable_list)
   !
   ! AVAILABLE QUANTITIES TO OUTPUT AND ORDER IN WHICH THEY WILL BE OUTPUT
   !
-  character(len=*), parameter :: var_order(1:70) = ["Density               ", &
+  character(len=*), parameter :: var_order(1:71) = ["Density               ", &
                                                     "Momentum              ", &
                                                     "Energy                ", &
                                                     "Velocity              ", &
@@ -5415,6 +5473,7 @@ subroutine get_cgns_sol_variables(variable_list)
                                                     "PositivityTheta       ", &
                                                     "EntropyLimiterStrength", &
                                                     "EntropyLimit          ", &
+                                                    "EntropyJumpMarker     ", &
                                                     "Timestep              ", &
                                                     "LocalTimestep         ", &
                                                     "Partition             ", &
@@ -5664,6 +5723,9 @@ continue
     if ( entropy_limiter%Option /= ENTLIM_OPT__OFF ) then
         call add_sol_variable(variable_list, "EntropyLimiterStrength") 
         call add_sol_variable(variable_list, "EntropyLimit") 
+        if ( entropy_limiter%Jump_Gating ) then
+            call add_sol_variable(variable_list, "EntropyJumpMarker")
+        endif
     endif
   end if
   !

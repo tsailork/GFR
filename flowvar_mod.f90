@@ -87,6 +87,7 @@ module flowvar_mod
   ! AMOUNT OF H-O MODES PRESERVED BY LIMITER 1=good, 0=P0
   real(wp), save, public, allocatable :: positivity_limiter_theta(:,:)
   real(wp), save, public, allocatable :: entropy_limiter_strength(:,:)
+  real(wp), save, public, allocatable :: entropy_jump_marker(:,:)
   !
   ! CELL_DISS : array to keep track of the dissipation added to each
   !             cell by the limiter filter

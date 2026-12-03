@@ -93,7 +93,7 @@ subroutine perform_entropy_limiting(nst)
   use limiters_mod, only : apply_filter_limiter_to_usp
   use flowvar_mod,  only : scaled_marker, get_marker_index, nmarker
   use flowvar_mod,  only : usp,gpsp,faceusp,facegpsp
-  use flowvar_mod,  only : entropy_limiter_strength
+  use flowvar_mod,  only : entropy_limiter_strength, entropy_jump_marker
   use thermo_mod,   only : update_thermo_properties, update_mixture_density
   use eqn_idx_mod,  only : ngamm
   !
@@ -151,11 +151,22 @@ continue
   midx    = imarker
   entropy_limiter_strength(:,imarker) = zero
   !
+  ! Allocate and reset the jump-gating troubled-cell marker when enabled
+  !
+  if (entropy_limiter%Jump_Gating) then
+    if (.not. allocated(entropy_jump_marker)) then
+      allocate ( entropy_jump_marker(1:ncell,1:nmarker) , source=zero , &
+                 stat=ierr , errmsg=error_message )
+      call alloc_error(pname,"entropy_jump_marker",1,__LINE__,__FILE__, &
+                       ierr,error_message)
+      !$ACC UPDATE DEVICE(entropy_jump_marker)
+    end if
+    entropy_jump_marker(:,imarker) = zero
+  end if
+  !
   bad_cell = init_array(ncell,fals) ! F2003 AUTO-REALLOC
   !
   !>>  Make sure needed arrays are allocated
-  !
-  call allocate_cell_ave()
   !
   if (.not. allocated(cell_ave_entropy)) then
     allocate(cell_ave_entropy(ncell), source=one)
@@ -185,9 +196,12 @@ continue
     end if
   end if
   !
-  ! Always compute cell average solution and gas properties because
-  ! positivity_preserving_limiter deallocates cell_ave_sol before returning.
-  call compute_cell_ave_sol()
+  ! Reuse cell_ave_sol / cell_ave_gp from positivity_preserving_limiter when
+  ! already allocated; otherwise allocate and compute them here.
+  if (.not. allocated(cell_ave_sol)) then
+    call allocate_cell_ave()
+    call compute_cell_ave_sol()
+  end if
   !
   ! > Get entropy at every solpt and facepoint
   ! entropycalculation
@@ -233,6 +247,7 @@ continue
       if (.not. cell_has_pressure_jump(ic, entropy_limiter%Jump_Tol)) then
         cycle cellloop
       end if
+      entropy_jump_marker(ic,imarker) = one
     end if
     !
     n1 = cell(ic)%beg_sp ! beginning solution point index for this cell

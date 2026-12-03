@@ -603,7 +603,8 @@ continue
   !
   ! Ensures the positivity of density and pressure
   if (Positivity%Option /= POSLIM_OPT__OFF) then
-    call positivity_preserving_limiter(nst)
+    call positivity_preserving_limiter(nst, &
+           keep_cell_ave=(entropy_limiter%Option /= ENTLIM_OPT__OFF))
     call check_for_bad_number(__LINE__,__FILE__)
   end if
   !
