@@ -61,6 +61,8 @@ module thermo_mod
   !
   real(wp), public, protected, save, allocatable :: rspec(:)
   !
+  real(wp), public, protected, save, allocatable :: e_species_min(:)
+  !
   real(wp), protected, save, allocatable :: cp_coef(:,:,:)
   real(wp), protected, save, allocatable :: enth_coef(:,:,:)
   real(wp), protected, save, allocatable :: gbfe_coef(:,:,:)
@@ -186,6 +188,9 @@ subroutine init_thermo_mod(cv,pv,gp)
   !
   !.. Local Allocatable Arrays ..
   real(wp),         allocatable :: tmp_mass_frac(:)
+  real(wp),         allocatable :: cv_unit(:,:)
+  real(wp),         allocatable :: e_min_tmp(:)
+  real(wp)                      :: e_tmp(1:1)
   character(len=:), allocatable :: species_list(:)
   !
   !.. Local Parameters ..
@@ -831,6 +836,37 @@ continue
 #endif
     end do
     !
+  end if
+  !
+  if (ncs > 0) then
+    if (allocated(e_species_min)) then
+      deallocate ( e_species_min , stat=ierr , errmsg=error_message )
+      call alloc_error(pname,"e_species_min",2,__LINE__,__FILE__, &
+                       ierr,error_message)
+    end if
+    allocate ( cv_unit(1:1,1:nq) , source=zero , &
+               stat=ierr , errmsg=error_message )
+    call alloc_error(pname,"cv_unit",1,__LINE__,__FILE__,ierr,error_message)
+    allocate ( e_min_tmp(1:ncs) , source=zero , &
+               stat=ierr , errmsg=error_message )
+    call alloc_error(pname,"e_min_tmp",1,__LINE__,__FILE__, &
+                     ierr,error_message)
+    !
+    do m = 1,ncs
+      cv_unit(1,:)   = zero
+      cv_unit(1,nec) = one
+      cv_unit(1,m)   = one
+      call compute_minimum_internal_energy(1,1,cv_unit,e_tmp)
+      e_min_tmp(m) = e_tmp(1)
+    end do
+    !
+    allocate ( e_species_min(1:ncs) , source=e_min_tmp , &
+               stat=ierr , errmsg=error_message )
+    call alloc_error(pname,"e_species_min",1,__LINE__,__FILE__, &
+                     ierr,error_message)
+    !
+    deallocate ( cv_unit , e_min_tmp , stat=ierr , errmsg=error_message )
+    call alloc_error(pname,"cv_unit",2,__LINE__,__FILE__,ierr,error_message)
   end if
   !
   call debug_timer(leaving_procedure,pname)
@@ -2050,44 +2086,51 @@ subroutine compute_minimum_internal_energy(n1,n2,cv,e)
   use ovar, only : tref
   !
   !.. Formal Arguments ..
-  integer,     intent(in) :: n1
-  integer,     intent(in) :: n2
-  real(wp), intent(inout) :: cv(:,:)
+  integer,  intent(in)    :: n1
+  integer,  intent(in)    :: n2
+  real(wp), intent(in)    :: cv(:,:)
   real(wp), intent(inout) :: e(:)
   !
   !.. Local Scalars / Arrays ..
-  integer  :: n,nr
-  real(wp) :: rho_inv,velx,vely,velz,q2,tmin
-  real(wp), dimension(:), allocatable :: rmix,h,t
+  integer  :: n
+  real(wp) :: tmin
+  real(wp), dimension(:),   allocatable :: rmix,h,t
+  real(wp), dimension(:,:), allocatable :: ym
   !
   !.. Local Parameters ..
   character(len=*), parameter :: pname = "compute_minimum_internal_energy"
   !
 continue
   !
+  if (ncs == 0) then
+    e(n1:n2) = zero
+    return
+  end if
+  !
+  if (allocated(e_species_min)) then
+    do n = n1,n2
+      e(n) = dot_product(cv(n,1:ncs),e_species_min(1:ncs)) / cv(n,nec)
+    end do
+    return
+  end if
+  !
+  ! Startup fallback (used once inside init_thermo_mod to populate e_species_min)
   tmin = eps1 / tref
-  rmix = cv(:,1) ! 2003 Fortan reallocation -> initialize it
-  h    = cv(:,1) ! 2003 Fortan reallocation -> initialize it
-  t    = init_array(SIZE(cv,dim=1),tmin)  ! fortran 2003
+  allocate ( rmix(1:n2) , h(1:n2) , t(1:n2) , ym(1:n2,1:ncs) )
+  t(n1:n2) = tmin
   !
   do n = n1,n2
-    cv(n,1:ncs) = cv(n,1:ncs)/cv(n,nec)
+    ym(n,1:ncs) = cv(n,1:ncs) / cv(n,nec)
   end do
   !
-  call compute_mixture_rgas(n1,n2,cv(:,1:ncs),rmix)
-  call compute_mixture_enthalpy(n1,n2,cv(:,1:ncs),t,h)
+  call compute_mixture_rgas(n1,n2,ym,rmix)
+  call compute_mixture_enthalpy(n1,n2,ym,t,h)
   !
   do n = n1,n2
-      e(n) = h(n) - rmix(n)*tmin
+    e(n) = h(n) - rmix(n)*tmin
   end do
   !
-  do n = n1,n2
-    cv(n,1:ncs) = cv(n,1:ncs)*cv(n,nec)
-  end do
-  !
-  deallocate(rmix)
-  deallocate(t)
-  deallocate(h)
+  deallocate ( rmix , h , t , ym )
   !
 end subroutine compute_minimum_internal_energy
 !
