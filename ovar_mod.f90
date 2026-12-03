@@ -372,6 +372,14 @@ module ovar
   character(len=:), public, save, allocatable :: plot3d_bcsfile
   real(wp),         public, save :: grid_scaling_factor = 1.0_wp
   !
+  ! PIPE EXIT DUCT CONSTRICTION OPTIONS (POST-GRID_SCALING_FACTOR UNITS)
+  logical(lk),      public, save :: pipe_constrict_enable  = fals
+  real(wp),         public, save :: pipe_constrict_x_start = zero
+  real(wp),         public, save :: pipe_constrict_x_end   = one
+  real(wp),         public, save :: pipe_constrict_scale   = one
+  real(wp),         public, save :: pipe_constrict_y0      = zero
+  real(wp),         public, save :: pipe_constrict_z0      = zero
+  !
   ! INTERNAL GRID PARAMETERS
   !> Resolution for 1d internal grid:
   !>   (<0) user specified number of cells,
