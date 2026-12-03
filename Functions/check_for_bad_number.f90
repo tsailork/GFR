@@ -16,9 +16,9 @@ subroutine check_for_bad_number(line_num,file_name,ival)
   use module_kind_types, only : MPI_COMM_WORLD
 ! use module_kind_types, only : MPI_IN_PLACE
 #ifdef USE_MPI_F08
-  use mpi_f08, only : MPI_IN_PLACE
+  use mpi_f08, only : MPI_IN_PLACE, MPI_LOGICAL, MPI_LOR
 #else
-  use mpi,     only : MPI_IN_PLACE
+  use mpi,     only : MPI_IN_PLACE, MPI_LOGICAL, MPI_LOR
 #endif
 #ifndef SPECIAL_FOR_GNU
   use, intrinsic :: ieee_exceptions, only : ieee_usual
@@ -35,7 +35,8 @@ subroutine check_for_bad_number(line_num,file_name,ival)
 #ifndef SPECIAL_FOR_GNU
   !
   !.. Local Scalars ..
-  integer :: n,m
+  integer      :: n,m
+  logical(ldk) :: any_exception
   !
   character(len=200) :: overflow_fmt
   character(len=200) :: divide_by_zero_fmt
@@ -48,10 +49,10 @@ subroutine check_for_bad_number(line_num,file_name,ival)
   !
   !.. Local Arrays ..
   integer      :: bad_number_found(1:size(ieee_usual))
-  integer      :: bad_numbers_found(1:size(ieee_usual),1:ncpu)
   logical(ldk) :: signaling_exceptions(1:size(ieee_usual))
   !
   !.. Local Allocatable Arrays ..
+  integer, allocatable :: bad_numbers_found(:,:)
   integer, allocatable :: signaling_cpus(:)
   !
   !.. Local Parameters ..
@@ -60,38 +61,41 @@ subroutine check_for_bad_number(line_num,file_name,ival)
 continue
 #ifndef DISABLE_CHECK_FOR_BAD_NUMBER
   !
-  overflow_error = repeat(" ",1000000)       ! F2003 AUTO-REALLOC
-  divide_by_zero_error = repeat(" ",1000000) ! F2003 AUTO-REALLOC
-  invalid_error = repeat(" ",1000000)        ! F2003 AUTO-REALLOC
-  output_message = repeat(" ",4000000)       ! F2003 AUTO-REALLOC
-  !
-  ! First check to make sure that no floating-point exceptions are signaling
+  ! Fast path: check IEEE sticky exception flags locally and reduce a single
+  ! logical across ranks. Only allocate diagnostic buffers and gather per-rank
+  ! details if an exception actually occurred.
   !
   call ieee_get_flag(ieee_usual,signaling_exceptions)
-  !
-#ifdef USE_GATHER
-  bad_numbers_found(:,:) = 0
-  bad_numbers_found(:,mypnum+1) = merge(1,0,signaling_exceptions)
-#else
-  bad_number_found = merge(1,0,signaling_exceptions)
-#endif
+  any_exception = any(signaling_exceptions)
   !
   if (ncpu > 1) then
-#ifdef USE_GATHER
-  call mpi_allgather(MPI_IN_PLACE,0_int_mpi,mpi_inttyp,bad_numbers_found, &
-                     size(bad_numbers_found,dim=1,kind=int_mpi), &
-                     mpi_inttyp,MPI_COMM_WORLD,mpierr)
-#else
-  call mpi_allreduce(MPI_IN_PLACE,bad_number_found, &
-                     size(bad_number_found,kind=int_mpi), &
-                     mpi_inttyp,MPI_MAX,MPI_COMM_WORLD,mpierr)
-#endif
+    call mpi_allreduce(MPI_IN_PLACE,any_exception,1_int_mpi, &
+                       MPI_LOGICAL,MPI_LOR,MPI_COMM_WORLD,mpierr)
   end if
   !
+  if (any_exception) then
+    !
+    overflow_error       = repeat(" ",1000000) ! F2003 AUTO-REALLOC
+    divide_by_zero_error = repeat(" ",1000000) ! F2003 AUTO-REALLOC
+    invalid_error        = repeat(" ",1000000) ! F2003 AUTO-REALLOC
+    output_message       = repeat(" ",4000000) ! F2003 AUTO-REALLOC
+    !
 #ifdef USE_GATHER
-  if (sum(bad_numbers_found) > 0) then
+    allocate ( bad_numbers_found(1:size(ieee_usual),1:ncpu) )
+    bad_numbers_found(:,:) = 0
+    bad_numbers_found(:,mypnum+1) = merge(1,0,signaling_exceptions)
+    if (ncpu > 1) then
+      call mpi_allgather(MPI_IN_PLACE,0_int_mpi,mpi_inttyp,bad_numbers_found, &
+                         size(bad_numbers_found,dim=1,kind=int_mpi), &
+                         mpi_inttyp,MPI_COMM_WORLD,mpierr)
+    end if
 #else
-  if (sum(bad_number_found) > 0) then
+    bad_number_found = merge(1,0,signaling_exceptions)
+    if (ncpu > 1) then
+      call mpi_allreduce(MPI_IN_PLACE,bad_number_found, &
+                         size(bad_number_found,kind=int_mpi), &
+                         mpi_inttyp,MPI_MAX,MPI_COMM_WORLD,mpierr)
+    end if
 #endif
     !
     if (len_trim(adjustl(src_file_with_bad_number)) == 0) then
@@ -150,6 +154,8 @@ continue
                                 trim(adjustl(divide_by_zero_error)), &
                                 trim(adjustl(invalid_error))
     end if
+    !
+    if (allocated(bad_numbers_found)) deallocate ( bad_numbers_found )
     !
 #else
     if (bad_number_found(1) > 0) write (overflow_error,101)
