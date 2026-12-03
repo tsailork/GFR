@@ -324,11 +324,7 @@ continue
   !       of the loop to compute the final time step size.
   !
   if (governing_equations == NavierStokes_Eqns) then
-    !$ACC PARALLEL LOOP PRESENT(facegpsp,viscl,viscr)
-    do n = n1,n2
-      viscl(n) = facegpsp(n,nvisc,1)
-      viscr(n) = facegpsp(n,nvisc,2)
-    end do
+    call compute_viscous_diffusivity(n1,n2,faceusp,facegpsp,viscl,viscr)
   else
     !$ACC PARALLEL LOOP PRESENT(viscl,viscr)
     do n = n1,n2
@@ -562,11 +558,7 @@ continue
   !       of the loop to compute the final time step size.
   !
   if (governing_equations == NavierStokes_Eqns) then
-    !$ACC PARALLEL LOOP PRESENT(facegpsp,viscl,viscr)
-    do n = n1,n2
-      viscl(n) = facegpsp(n,nvisc,1)
-      viscr(n) = facegpsp(n,nvisc,2)
-    end do
+    call compute_viscous_diffusivity(n1,n2,faceusp,facegpsp,viscl,viscr)
   else
     !$ACC PARALLEL LOOP PRESENT(viscl,viscr)
     do n = n1,n2
@@ -1891,6 +1883,47 @@ continue
   end if
   !
 end subroutine check_final_time
+!
+!###############################################################################
+!
+pure subroutine compute_viscous_diffusivity(n1,n2,face_cv,face_gp,viscl,viscr)
+  !
+  !.. Use Statements ..
+  use ovar, only : Pr, schmidt_lam
+  !
+  !.. Formal Arguments ..
+  integer,  intent(in)    :: n1
+  integer,  intent(in)    :: n2
+  real(wp), intent(in)    :: face_cv(:,:,:)
+  real(wp), intent(in)    :: face_gp(:,:,:)
+  real(wp), intent(inout) :: viscl(:)
+  real(wp), intent(inout) :: viscr(:)
+  !
+  !.. Local Scalars ..
+  integer  :: n
+  real(wp) :: inv_pr, inv_sc, diff_floor
+  real(wp) :: rhol, rhor, scale_l, scale_r
+  !
+continue
+  !
+  inv_pr = one / max(Pr, eps12)
+  diff_floor = four / three
+  if (ncs > 0) then
+    inv_sc = one / max(schmidt_lam, eps12)
+    diff_floor = max(diff_floor, inv_sc)
+  end if
+  !
+  !$ACC PARALLEL LOOP PRESENT(face_cv,face_gp,viscl,viscr)
+  do n = n1,n2
+    rhol    = max(face_cv(n,nec,1), eps12)
+    rhor    = max(face_cv(n,nec,2), eps12)
+    scale_l = max(diff_floor, face_gp(n,ngamm,1) * inv_pr)
+    scale_r = max(diff_floor, face_gp(n,ngamm,2) * inv_pr)
+    viscl(n) = (face_gp(n,nvisc,1) / rhol) * scale_l
+    viscr(n) = (face_gp(n,nvisc,2) / rhor) * scale_r
+  end do
+  !
+end subroutine compute_viscous_diffusivity
 !
 !###############################################################################
 !
