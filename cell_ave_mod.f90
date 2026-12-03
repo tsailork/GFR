@@ -78,7 +78,15 @@ subroutine allocate_cell_ave
   !
 continue
   !
-  ! Allocate array for storing the cell averaged solution
+  ! Allocate array for storing the cell averaged solution (reused across RK stages)
+  !
+  if (allocated(cell_ave_sol)) then
+    if (size(cell_ave_sol,dim=1) /= ncell .or. size(cell_ave_sol,dim=2) /= nq) then
+      deallocate( cell_ave_sol , stat=ierr , errmsg=error_message )
+      call alloc_error(pname,"cell_ave_sol",2,__LINE__,__FILE__, &
+                       ierr,error_message)
+    end if
+  end if
   !
   if (.not. allocated(cell_ave_sol)) then
     allocate( cell_ave_sol(1:ncell,1:nq), source=zero, &
@@ -89,6 +97,14 @@ continue
     ! Set values of the geometry coefficients used for cell averaging.
     call set_cell_ave_coef
     !
+  end if
+  !
+  if (allocated(cell_ave_gp)) then
+    if (size(cell_ave_gp,dim=1) /= ncell .or. size(cell_ave_gp,dim=2) /= ng) then
+      deallocate( cell_ave_gp , stat=ierr , errmsg=error_message )
+      call alloc_error(pname,"cell_ave_gp",2,__LINE__,__FILE__, &
+                       ierr,error_message)
+    end if
   end if
   !
   if (.not. allocated(cell_ave_gp)) then
@@ -110,8 +126,10 @@ end subroutine allocate_cell_ave
 !###############################################################################
 !> Deallocate module arrays for cell averaging.
 !>
-!> This acts as a pop request for memory, decrementing the stack counter and
-!> deallocating when no longer needed.
+!> This acts as a pop request for memory, decrementing the stack counter.
+!> Arrays remain persistently allocated across RK stages to avoid repeated
+!> heap allocation/deallocation churn and are only freed when force_dealloc
+!> is explicitly .true.
 !###############################################################################
 subroutine deallocate_cell_ave(force_dealloc)
   !
@@ -120,7 +138,8 @@ subroutine deallocate_cell_ave(force_dealloc)
   logical(lk), optional, intent(in) :: force_dealloc
   !
   !.. Local Scalars ..
-  integer :: ierr
+  integer     :: ierr
+  logical(lk) :: do_dealloc
   !
   !.. Local Parameters ..
   character(len=*), parameter :: pname = "deallocate_cell_ave"
@@ -129,11 +148,15 @@ subroutine deallocate_cell_ave(force_dealloc)
   !
   cell_ave_is_allocated = max(cell_ave_is_allocated - 1, 0)
   !
+  do_dealloc = fals
   if ( present(force_dealloc) ) then
-    if (force_dealloc) cell_ave_is_allocated = 0
+    if (force_dealloc) then
+      cell_ave_is_allocated = 0
+      do_dealloc = true
+    end if
   end if
   !
-  if ( cell_ave_is_allocated == 0 ) then
+  if ( do_dealloc .and. cell_ave_is_allocated == 0 ) then
     !
     if ( allocated(cell_ave_sol) ) then
       deallocate( cell_ave_sol , stat=ierr , errmsg=error_message )

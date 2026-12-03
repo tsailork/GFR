@@ -55,9 +55,16 @@ module entropy_limiter_mod
   !
   real(wp), save, public, allocatable, dimension(:) :: entropy_minimum
   !.. Module Arrays ..
-  real(wp), save, allocatable, dimension(:) :: entropy_sp
-  real(wp), save, allocatable, dimension(:) :: entropy_fp
-  real(wp), save, allocatable, dimension(:) :: cell_ave_entropy
+  real(wp),     save, allocatable, dimension(:)     :: entropy_sp
+  real(wp),     save, allocatable, dimension(:)     :: entropy_fp
+  real(wp),     save, allocatable, dimension(:)     :: cell_ave_entropy
+  logical(ldk), save, allocatable, dimension(:)     :: bad_cell_ws
+  logical(ldk), save, allocatable, dimension(:)     :: troubled_cell_ws
+  real(wp),     save, allocatable, dimension(:,:)   :: usp_filtered_ws
+  real(wp),     save, allocatable, dimension(:,:)   :: usp_temp_ws
+  real(wp),     save, allocatable, dimension(:,:,:) :: ufp_filtered_ws
+  real(wp),     save, allocatable, dimension(:,:,:) :: ufp_temp_ws
+  real(wp),     save, allocatable, dimension(:)     :: smin_tmp_ws
   !
   !.. Public Procedures ..
   public :: perform_entropy_limiting
@@ -89,7 +96,8 @@ subroutine perform_entropy_limiting(nst)
   use flux_mod,     only : interp_cv_to_flxpts
   use mlp_mod,      only : interp_cv_to_nodepts
   use cell_ave_mod, only : allocate_cell_ave, deallocate_cell_ave, &
-                           compute_cell_ave_sol, cell_ave_sol, cell_ave_gp
+                           compute_cell_ave_sol, cell_ave_sol, cell_ave_gp, &
+                           cell_ave_is_allocated
   use limiters_mod, only : apply_filter_limiter_to_usp
   use flowvar_mod,  only : scaled_marker, get_marker_index, nmarker
   use flowvar_mod,  only : usp,gpsp,faceusp,facegpsp
@@ -114,12 +122,10 @@ subroutine perform_entropy_limiting(nst)
   integer :: entropy_filter_type,ierr
   !
   !.. Local Arrays ..
-  logical(ldk), allocatable :: bad_cell(:), troubled_cell(:)
-  real(wp), allocatable     :: usp_filtered(:,:), usp_temp(:,:), gp_filtered(:)
-  real(wp), allocatable     :: ufp_filtered(:,:,:), ufp_temp(:,:,:)
-  real(wp)                  :: cell_nodeusp(1:maxNP,1:nq)
-  real(wp)                  :: cell_nodegpsp(1:maxNP,1:ng)
-  real(wp)                  :: cell_nodeusp_filt(1:maxNP,1:nq)
+  real(wp) :: gp_filtered(1:ng)
+  real(wp) :: cell_nodeusp(1:maxNP,1:nq)
+  real(wp) :: cell_nodegpsp(1:maxNP,1:ng)
+  real(wp) :: cell_nodeusp_filt(1:maxNP,1:nq)
   !
 continue
   !
@@ -164,12 +170,30 @@ continue
     entropy_jump_marker(:,imarker) = zero
   end if
   !
-  bad_cell = init_array(ncell,fals) ! F2003 AUTO-REALLOC
+  if (allocated(bad_cell_ws)) then
+    if (size(bad_cell_ws) /= ncell) then
+      deallocate ( bad_cell_ws , stat=ierr , errmsg=error_message )
+      call alloc_error(pname,"bad_cell_ws",2,__LINE__,__FILE__,ierr,error_message)
+    end if
+  end if
+  if (.not. allocated(bad_cell_ws)) then
+    allocate ( bad_cell_ws(1:ncell) , stat=ierr , errmsg=error_message )
+    call alloc_error(pname,"bad_cell_ws",1,__LINE__,__FILE__,ierr,error_message)
+  end if
+  bad_cell_ws(1:ncell) = fals
   !
   !>>  Make sure needed arrays are allocated
   !
+  if (allocated(cell_ave_entropy)) then
+    if (size(cell_ave_entropy) /= ncell) then
+      deallocate ( cell_ave_entropy , stat=ierr , errmsg=error_message )
+      call alloc_error(pname,"cell_ave_entropy",2,__LINE__,__FILE__,ierr,error_message)
+    end if
+  end if
   if (.not. allocated(cell_ave_entropy)) then
-    allocate(cell_ave_entropy(ncell), source=one)
+    allocate ( cell_ave_entropy(1:ncell) , source=one , &
+               stat=ierr , errmsg=error_message )
+    call alloc_error(pname,"cell_ave_entropy",1,__LINE__,__FILE__,ierr,error_message)
     !$ACC UPDATE DEVICE(cell_ave_entropy)
   end if
   !
@@ -197,8 +221,11 @@ continue
   end if
   !
   ! Reuse cell_ave_sol / cell_ave_gp from positivity_preserving_limiter when
-  ! already allocated; otherwise allocate and compute them here.
-  if (.not. allocated(cell_ave_sol)) then
+  ! active (cell_ave_is_allocated > 0); otherwise activate and compute them here.
+  ! NOTE: cell_ave_sol remains persistently allocated across stages, so we MUST
+  !       test cell_ave_is_allocated rather than allocated(cell_ave_sol) to
+  !       avoid reusing stale averages when Positivity%Option == 0.
+  if (cell_ave_is_allocated == 0) then
     call allocate_cell_ave()
     call compute_cell_ave_sol()
   end if
@@ -259,7 +286,7 @@ continue
       !
       ! Skip rest of cell if we know it needs limiting
       if (bad_entropy) then
-        bad_cell(ic) = true
+        bad_cell_ws(ic) = true
         any_bad_cell = true
         cycle cellloop
       end if
@@ -278,7 +305,7 @@ continue
         !
         ! Skip rest of cell if we know it needs limiting
         if (bad_entropy) then
-          bad_cell(ic) = true
+          bad_cell_ws(ic) = true
           any_bad_cell = true
           cycle cellloop
         end if
@@ -294,7 +321,7 @@ continue
       end if
       do nn = 1,num_cell_nodes
         if (cell_nodeusp(nn,nec) <= zero) then
-          bad_cell(ic) = true
+          bad_cell_ws(ic) = true
           any_bad_cell = true
           cycle cellloop
         end if
@@ -304,7 +331,7 @@ continue
                                     loc='node', caller_name=pname)
       do nn = 1,num_cell_nodes
         if (cell_nodegpsp(nn,npres) <= zero) then
-          bad_cell(ic) = true
+          bad_cell_ws(ic) = true
           any_bad_cell = true
           cycle cellloop
         end if
@@ -315,7 +342,7 @@ continue
         end if
         node_entropy = cell_nodegpsp(nn,npres) * (cell_nodeusp(nn,nec)**(-g_pt))
         if (node_entropy < entropy_minimum(ic)) then
-          bad_cell(ic) = true
+          bad_cell_ws(ic) = true
           any_bad_cell = true
           cycle cellloop
         end if
@@ -327,8 +354,6 @@ continue
   ! Early exit if no cells require entropy limiting
   if (.not. any_bad_cell) then
     call deallocate_cell_ave()
-    if (allocated(cell_ave_entropy)) deallocate(cell_ave_entropy)
-    if (allocated(bad_cell)) deallocate(bad_cell)
     call debug_timer(leaving_procedure,pname)
     return
   end if
@@ -337,7 +362,7 @@ continue
   ! >>> GET CELL AVERAGED ENTROPY <<<
   ! ---------------------------------
   do ic = 1,ncell
-    if (.not. bad_cell(ic)) cycle
+    if (.not. bad_cell_ws(ic)) cycle
     ! entropycalculation
     if (ncs == 0) then
       g_pt = gam
@@ -353,29 +378,91 @@ continue
   ! -------------------------------
   if (entropy_filter_type == ENTLIM_OPT__ScaledFilter) then
     !
-    ! Compute the reference modal-filtered solution in bad cells
-    usp_filtered  = usp       ! F2003 Auto-Reallocation
-    troubled_cell = bad_cell  ! F2003 Auto-Reallocation
+    ! Ensure persistent ScaledFilter workspace arrays are allocated
+    if (allocated(usp_filtered_ws)) then
+      if (size(usp_filtered_ws,dim=1) /= n_solpts .or. &
+          size(usp_filtered_ws,dim=2) /= nq) then
+        deallocate ( usp_filtered_ws , stat=ierr , errmsg=error_message )
+        call alloc_error(pname,"usp_filtered_ws",2,__LINE__,__FILE__,ierr,error_message)
+      end if
+    end if
+    if (.not. allocated(usp_filtered_ws)) then
+      allocate ( usp_filtered_ws(1:n_solpts,1:nq) , stat=ierr , errmsg=error_message )
+      call alloc_error(pname,"usp_filtered_ws",1,__LINE__,__FILE__,ierr,error_message)
+    end if
     !
-    allocate(gp_filtered(1:ng), source=zero)
+    if (allocated(troubled_cell_ws)) then
+      if (size(troubled_cell_ws) /= ncell) then
+        deallocate ( troubled_cell_ws , stat=ierr , errmsg=error_message )
+        call alloc_error(pname,"troubled_cell_ws",2,__LINE__,__FILE__,ierr,error_message)
+      end if
+    end if
+    if (.not. allocated(troubled_cell_ws)) then
+      allocate ( troubled_cell_ws(1:ncell) , stat=ierr , errmsg=error_message )
+      call alloc_error(pname,"troubled_cell_ws",1,__LINE__,__FILE__,ierr,error_message)
+    end if
+    !
+    ! Compute the reference modal-filtered solution in bad cells
+    usp_filtered_ws(1:n_solpts,1:nq) = usp(1:n_solpts,1:nq)
+    troubled_cell_ws(1:ncell)        = bad_cell_ws(1:ncell)
+    !
+    gp_filtered(1:ng) = zero
     !
     scaled_marker(:,midx) = one
-    call apply_filter_limiter_to_usp(troubled_cell,usp_filtered)
+    call apply_filter_limiter_to_usp(troubled_cell_ws,usp_filtered_ws)
     scaled_marker(:,midx) = zero
     !
     if (entropy_limiter%Check_Faces) then
       !
+      if (allocated(usp_temp_ws)) then
+        if (size(usp_temp_ws,dim=1) /= n_solpts .or. &
+            size(usp_temp_ws,dim=2) /= nq) then
+          deallocate ( usp_temp_ws , stat=ierr , errmsg=error_message )
+          call alloc_error(pname,"usp_temp_ws",2,__LINE__,__FILE__,ierr,error_message)
+        end if
+      end if
+      if (.not. allocated(usp_temp_ws)) then
+        allocate ( usp_temp_ws(1:n_solpts,1:nq) , stat=ierr , errmsg=error_message )
+        call alloc_error(pname,"usp_temp_ws",1,__LINE__,__FILE__,ierr,error_message)
+      end if
+      !
+      if (allocated(ufp_filtered_ws)) then
+        if (size(ufp_filtered_ws,dim=1) /= n_flxpts .or. &
+            size(ufp_filtered_ws,dim=2) /= nq .or. &
+            size(ufp_filtered_ws,dim=3) /= 2) then
+          deallocate ( ufp_filtered_ws , stat=ierr , errmsg=error_message )
+          call alloc_error(pname,"ufp_filtered_ws",2,__LINE__,__FILE__,ierr,error_message)
+        end if
+      end if
+      if (.not. allocated(ufp_filtered_ws)) then
+        allocate ( ufp_filtered_ws(1:n_flxpts,1:nq,1:2) , stat=ierr , errmsg=error_message )
+        call alloc_error(pname,"ufp_filtered_ws",1,__LINE__,__FILE__,ierr,error_message)
+      end if
+      !
+      if (allocated(ufp_temp_ws)) then
+        if (size(ufp_temp_ws,dim=1) /= n_flxpts .or. &
+            size(ufp_temp_ws,dim=2) /= nq .or. &
+            size(ufp_temp_ws,dim=3) /= 2) then
+          deallocate ( ufp_temp_ws , stat=ierr , errmsg=error_message )
+          call alloc_error(pname,"ufp_temp_ws",2,__LINE__,__FILE__,ierr,error_message)
+        end if
+      end if
+      if (.not. allocated(ufp_temp_ws)) then
+        allocate ( ufp_temp_ws(1:n_flxpts,1:nq,1:2) , stat=ierr , errmsg=error_message )
+        call alloc_error(pname,"ufp_temp_ws",1,__LINE__,__FILE__,ierr,error_message)
+      end if
+      !
       !SETH: SHOULD PROBABLY ADD USP AND FACEUSP AS INPUTS TO
       !      INTERP_CV_TO_FLXPTS TO PREVENT HAVING TO SWAP ARRAYS LIKE THIS.
-      usp_temp = usp      ! F2003 Auto-Reallocation
-      ufp_temp = faceusp  ! F2003 Auto-Reallocation
+      usp_temp_ws(1:n_solpts,1:nq)       = usp(1:n_solpts,1:nq)
+      ufp_temp_ws(1:n_flxpts,1:nq,1:2)   = faceusp(1:n_flxpts,1:nq,1:2)
       ! Get facepoints from filtered solution
-      usp = usp_filtered
+      usp(1:n_solpts,1:nq)               = usp_filtered_ws(1:n_solpts,1:nq)
       call interp_cv_to_flxpts(999,nst,cv_only=true)
       !
-      ufp_filtered = faceusp
-      faceusp      = ufp_temp
-      usp          = usp_temp
+      ufp_filtered_ws(1:n_flxpts,1:nq,1:2) = faceusp(1:n_flxpts,1:nq,1:2)
+      faceusp(1:n_flxpts,1:nq,1:2)         = ufp_temp_ws(1:n_flxpts,1:nq,1:2)
+      usp(1:n_solpts,1:nq)                 = usp_temp_ws(1:n_solpts,1:nq)
       !
     end if
     !
@@ -386,20 +473,20 @@ continue
     u_lim    = max(eps12, positivity%Pressure_Limit / (rhoref*aref*aref))
     !
     do ic = 1,ncell
-      if (.not. bad_cell(ic)) cycle
+      if (.not. bad_cell_ws(ic)) cycle
       n1 = cell(ic)%beg_sp
       n2 = cell(ic)%end_sp
       if (entropy_limiter%Check_Faces) then
         call recover_filtered_positivity(ic, n1, n2, true, &
                                          entropy_limiter%Check_Nodes, &
                                          cell_ave_sol(ic,1:nq), &
-                                         usp_filtered, dens_lim, u_lim, &
-                                         ufp_filt=ufp_filtered)
+                                         usp_filtered_ws, dens_lim, u_lim, &
+                                         ufp_filt=ufp_filtered_ws)
       else
         call recover_filtered_positivity(ic, n1, n2, fals, &
                                          entropy_limiter%Check_Nodes, &
                                          cell_ave_sol(ic,1:nq), &
-                                         usp_filtered, dens_lim, u_lim)
+                                         usp_filtered_ws, dens_lim, u_lim)
       end if
     end do
     !
@@ -410,7 +497,7 @@ continue
   ! -------------------------------
   cells_of_grid: &
   do ic = 1,ncell
-    if (.not. bad_cell(ic)) cycle
+    if (.not. bad_cell_ws(ic)) cycle
     !
     n1 = cell(ic)%beg_sp ! beginning solution point index for this cell
     n2 = cell(ic)%end_sp ! ending    solution point index for this cell
@@ -455,7 +542,7 @@ continue
       else if (entropy_filter_type == ENTLIM_OPT__ScaledFilter) then
         fssp = compute_scaled_filter_strength(entropy_sp(n), badness, &
                                               cell_ave_entropy(ic), &
-                                              usp_filtered(n,1:nq), &
+                                              usp_filtered_ws(n,1:nq), &
                                               gp_filtered, pname)
         filter_strength = max(fssp, filter_strength)
       end if
@@ -498,7 +585,7 @@ continue
           else if (entropy_filter_type == ENTLIM_OPT__ScaledFilter) then
             fssp = compute_scaled_filter_strength(entropy_fp(nfp), badness, &
                                                   cell_ave_entropy(ic), &
-                                                  ufp_filtered(nfp,1:nq,sf), &
+                                                  ufp_filtered_ws(nfp,1:nq,sf), &
                                                   gp_filtered, pname)
             filter_strength = max(fssp, filter_strength)
           end if
@@ -519,7 +606,7 @@ continue
         call update_mixture_density(1, num_cell_nodes, cell_nodeusp)
       end if
       if (entropy_filter_type == ENTLIM_OPT__ScaledFilter) then
-        call interp_cv_to_nodepts(cell(ic), n0, usp_filtered, cell_nodeusp_filt)
+        call interp_cv_to_nodepts(cell(ic), n0, usp_filtered_ws, cell_nodeusp_filt)
         if (ncs > 0) then
           call update_mixture_density(1, num_cell_nodes, cell_nodeusp_filt)
         end if
@@ -592,12 +679,12 @@ continue
         ! 0 <= fs <= 1: blend u -> u_safe
         do n = n1,n2
           usp(n,:) = (one - filter_strength)*usp(n,:) + &
-                     filter_strength*usp_filtered(n,:)
+                     filter_strength*usp_filtered_ws(n,:)
         end do
       else ! 1 < fs <= 2: blend u_safe -> u_ave
         do n = n1,n2
           usp(n,:) = (two - filter_strength) * &
-                     (usp_filtered(n,:) - cell_ave_sol(ic,:)) + &
+                     (usp_filtered_ws(n,:) - cell_ave_sol(ic,:)) + &
                      cell_ave_sol(ic,:)
         end do
       end if
@@ -623,7 +710,7 @@ continue
   if (entropy_limiter%Check_Faces) then
     call interp_cv_to_flxpts(999,nst,cv_only=true)
     do ic = 1,ncell
-      if (.not. bad_cell(ic)) cycle
+      if (.not. bad_cell_ws(ic)) cycle
       do ncf = 1,size(cell(ic)%face)
         nf  = cell(ic)%face(ncf)%idx  ! index of the current face
         sf  = cell(ic)%face(ncf)%side ! side of face that cell nc is on
@@ -647,14 +734,6 @@ continue
   !       JUST ADD THE IS_CURRENT CRAP
   !
   call deallocate_cell_ave()
-  if (allocated(cell_ave_entropy)) deallocate(cell_ave_entropy)
-  if (allocated(gp_filtered))      deallocate(gp_filtered)
-  if (allocated(usp_filtered))     deallocate(usp_filtered)
-  if (allocated(usp_temp))         deallocate(usp_temp)
-  if (allocated(ufp_filtered))     deallocate(ufp_filtered)
-  if (allocated(ufp_temp))         deallocate(ufp_temp)
-  if (allocated(bad_cell))         deallocate(bad_cell)
-  if (allocated(troubled_cell))    deallocate(troubled_cell)
   !
   call debug_timer(leaving_procedure,pname)
   !
@@ -1004,9 +1083,7 @@ subroutine calculate_entropy_bounds(is_first_iter)
   !
   !.. Local Scalars ..
   real(wp)      :: stol
-  integer       :: ic,lif,gif,icfn,side,n1,n2,n,nf,f1,f2
-  !.. Local Arrays ..
-  real(wp), allocatable :: smin_tmp(:)
+  integer       :: ierr,ic,lif,gif,icfn,side,n1,n2,n,nf,f1,f2
   !
 continue
   !
@@ -1096,7 +1173,17 @@ continue
   end do
   !
   ! > Step 2: Compare face neighbors and update rank local minimum bounds
-  smin_tmp = entropy_minimum ! Auto
+  if (allocated(smin_tmp_ws)) then
+    if (size(smin_tmp_ws) /= ncell) then
+      deallocate ( smin_tmp_ws , stat=ierr , errmsg=error_message )
+      call alloc_error(pname,"smin_tmp_ws",2,__LINE__,__FILE__,ierr,error_message)
+    end if
+  end if
+  if (.not. allocated(smin_tmp_ws)) then
+    allocate ( smin_tmp_ws(1:ncell) , stat=ierr , errmsg=error_message )
+    call alloc_error(pname,"smin_tmp_ws",1,__LINE__,__FILE__,ierr,error_message)
+  end if
+  smin_tmp_ws(1:ncell) = entropy_minimum(1:ncell)
   !
   do ic = 1,ncell
     do lif = 1, size(cell(ic)%face(:))
@@ -1117,16 +1204,17 @@ continue
         cycle
       end if
       !
-      smin_tmp(ic) = min(smin_tmp(ic), entropy_minimum(icfn))
+      smin_tmp_ws(ic) = min(smin_tmp_ws(ic), entropy_minimum(icfn))
       !
     end do
   end do
   !
   ! First try exp(Entropy) - stol    (good tolerancing for low entropy)
-  entropy_minimum(:) = max(eps12, smin_tmp(:) - stol)
+  entropy_minimum(1:ncell) = max(eps12, smin_tmp_ws(1:ncell) - stol)
   ! Then try exp(Entropy - stol)     (tolerancing for high entropy)
-  entropy_minimum(:) = min(entropy_minimum(:), (smin_tmp(:) * exp(-stol)))
- !entropy_minimum(:) = min(entropy_minimum(:), (smin_tmp(:) * exp(-one+stol)))
+  entropy_minimum(1:ncell) = min(entropy_minimum(1:ncell), &
+                                 (smin_tmp_ws(1:ncell) * exp(-stol)))
+ !entropy_minimum(:) = min(entropy_minimum(:), (smin_tmp_ws(:) * exp(-one+stol)))
   !
   call debug_timer(leaving_procedure,pname)
   !

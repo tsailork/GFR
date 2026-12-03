@@ -9076,9 +9076,6 @@ subroutine wait_faceusp()
   !
   logical(lk) :: using_entropy_limiter
   !
-  !.. Local Allocatable Arrays ..
-  _MPI_STATUS_TYPE_, allocatable :: fstat(:)
-  !
   !. Local Saved Scalars ..
   integer, save :: idx = -1
   !
@@ -9100,10 +9097,8 @@ continue
   !
   ! Wait for all faceusp sends and receives to complete
   !
-  fstat = reshape(fusp_istat,[size(fusp_istat)]) ! F2003 AUTO-REALLOCATION
-  call mpi_waitall(size(fusp_rqst,kind=int_mpi),fusp_rqst,fstat,mpierr)
-  !
-  deallocate ( fstat )
+  call mpi_waitall(size(fusp_rqst,kind=int_mpi),fusp_rqst, &
+                   MPI_STATUSES_IGNORE,mpierr)
   !
  !call mpi_f_sync_reg(fusp_recv_buffer)
   !
@@ -9838,9 +9833,6 @@ subroutine wait_facedusp()
   !.. Local Scalars ..
   integer :: i,k,l,m,nf,nfp,f0,ibeg,iend,nvar,ndim
   !
-  !.. Local Allocatable Arrays ..
-  _MPI_STATUS_TYPE_, allocatable :: fstat(:)
-  !
   !. Local Saved Scalars ..
   integer, save :: idx = -1
   !
@@ -9860,10 +9852,8 @@ continue
   !
   ! Wait for all facedusp sends and receives to complete
   !
-  fstat = reshape(fdusp_istat,[size(fdusp_istat)]) ! F2003 AUTO-REALLOCATION
-  call mpi_waitall(size(fdusp_rqst,kind=int_mpi),fdusp_rqst,fstat,mpierr)
-  !
-  deallocate ( fstat )
+  call mpi_waitall(size(fdusp_rqst,kind=int_mpi),fdusp_rqst, &
+                   MPI_STATUSES_IGNORE,mpierr)
   !
  !call mpi_f_sync_reg(fdusp_recv_buffer)
   !

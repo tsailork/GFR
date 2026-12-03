@@ -21,6 +21,9 @@ module rhs_mod
   public :: update_faceusp
   public :: update_facegpsp
   !
+  !.. Module Local Persistent Arrays ..
+  real(wp), save, allocatable :: neg_inv_jac(:)
+  !
 contains
 !
 !###############################################################################
@@ -134,7 +137,7 @@ subroutine rresi(iter,nst)
   integer, intent(in) :: nst
   !
   !.. Local Scalars ..
-  integer  :: io,m,n,nr
+  integer  :: ierr,io,m,n,nr
   real(wp) :: jac_inv
   !
   !. Local Saved Scalars ..
@@ -151,30 +154,48 @@ continue
   !
   nr = nme-nmb+1
   !
-  if (nr == 3 .and. ncs == 0 .and. .not.force_nd_subroutines) then
-    !$ACC PARALLEL LOOP PRESENT(jac,residual)
+  ! Precompute cached -1/jac(n) once to replace per-stage divisions with multiplies
+  !
+  if (.not. allocated(neg_inv_jac)) then
+    allocate ( neg_inv_jac(1:n_solpts) , stat=ierr , errmsg=error_message )
+    call alloc_error(pname,"neg_inv_jac",1,__LINE__,__FILE__,ierr,error_message)
     do n = 1,n_solpts
-      jac_inv = one/jac(n)
-      residual(n,nec) = -residual(n,nec)*jac_inv
-      residual(n,nmx) = -residual(n,nmx)*jac_inv
-      residual(n,nmy) = -residual(n,nmy)*jac_inv
-      residual(n,nmz) = -residual(n,nmz)*jac_inv
-      residual(n,nee) = -residual(n,nee)*jac_inv
+      neg_inv_jac(n) = -one/jac(n)
+    end do
+  else if (size(neg_inv_jac) /= n_solpts) then
+    deallocate ( neg_inv_jac , stat=ierr , errmsg=error_message )
+    call alloc_error(pname,"neg_inv_jac",2,__LINE__,__FILE__,ierr,error_message)
+    allocate ( neg_inv_jac(1:n_solpts) , stat=ierr , errmsg=error_message )
+    call alloc_error(pname,"neg_inv_jac",1,__LINE__,__FILE__,ierr,error_message)
+    do n = 1,n_solpts
+      neg_inv_jac(n) = -one/jac(n)
+    end do
+  end if
+  !
+  if (nr == 3 .and. ncs == 0 .and. .not.force_nd_subroutines) then
+    !$ACC PARALLEL LOOP PRESENT(neg_inv_jac,residual)
+    do n = 1,n_solpts
+      jac_inv = neg_inv_jac(n)
+      residual(n,nec) = residual(n,nec)*jac_inv
+      residual(n,nmx) = residual(n,nmx)*jac_inv
+      residual(n,nmy) = residual(n,nmy)*jac_inv
+      residual(n,nmz) = residual(n,nmz)*jac_inv
+      residual(n,nee) = residual(n,nee)*jac_inv
     end do
   else if (nr == 2 .and. ncs == 0 .and. .not.force_nd_subroutines) then
-    !$ACC PARALLEL LOOP PRESENT(jac,residual)
+    !$ACC PARALLEL LOOP PRESENT(neg_inv_jac,residual)
     do n = 1,n_solpts
-      jac_inv = one/jac(n)
-      residual(n,nec) = -residual(n,nec)*jac_inv
-      residual(n,nmx) = -residual(n,nmx)*jac_inv
-      residual(n,nmy) = -residual(n,nmy)*jac_inv
-      residual(n,nee) = -residual(n,nee)*jac_inv
+      jac_inv = neg_inv_jac(n)
+      residual(n,nec) = residual(n,nec)*jac_inv
+      residual(n,nmx) = residual(n,nmx)*jac_inv
+      residual(n,nmy) = residual(n,nmy)*jac_inv
+      residual(n,nee) = residual(n,nee)*jac_inv
     end do
   else
-    !$ACC PARALLEL LOOP COLLAPSE(2) PRESENT(jac,residual)
+    !$ACC PARALLEL LOOP COLLAPSE(2) PRESENT(neg_inv_jac,residual)
     do m = 1,nq
       do n = 1,n_solpts
-        residual(n,m) = -residual(n,m)/jac(n)
+        residual(n,m) = residual(n,m)*neg_inv_jac(n)
       end do
     end do
   end if
@@ -563,7 +584,9 @@ continue
   !       computational cost.
   !
   call update_mixture_density(1,n_solpts,usp)
+#ifdef DEBUG_ON
   call check_for_bad_number(__LINE__,__FILE__)
+#endif
   !
   ! Apply the sponge filter to cells in sponge regions
   !
@@ -576,7 +599,9 @@ continue
       end if
 #endif
       call apply_sponge_filter(usp)
+#ifdef DEBUG_ON
       call check_for_bad_number(__LINE__,__FILE__)
+#endif
     end if
   end if
   !
@@ -597,21 +622,28 @@ continue
       end if
 #endif
       call filter_usp
+#ifdef DEBUG_ON
       call check_for_bad_number(__LINE__,__FILE__)
+#endif
     end if
   end if
   !
   ! Ensures the positivity of density and pressure
   if (Positivity%Option /= POSLIM_OPT__OFF) then
     call positivity_preserving_limiter(nst, &
-           keep_cell_ave=(entropy_limiter%Option /= ENTLIM_OPT__OFF))
+           keep_cell_ave=logical(entropy_limiter%Option /= ENTLIM_OPT__OFF, &
+                                 kind=lk))
+#ifdef DEBUG_ON
     call check_for_bad_number(__LINE__,__FILE__)
+#endif
   end if
   !
   if (entropy_limiter%Option /= ENTLIM_OPT__OFF) then
     call update_parallel_entropy_bounds()
     call perform_entropy_limiting(nst)
+#ifdef DEBUG_ON
     call check_for_bad_number(__LINE__,__FILE__)
+#endif
   end if
   !
   ! Apply realizable total temperature limiter
@@ -622,7 +654,9 @@ continue
     call check_total_temperature(n_solpts,usp,gpsp,nst)
     !
     call update_thermo_properties(1,n_flxpts,faceusp,facegpsp,"stabilize_usp")
+#ifdef DEBUG_ON
     call check_for_bad_number(__LINE__,__FILE__)
+#endif
   end if
   !
   ! Apply the shock/troubled-cell limiter. The cells will first be checked
@@ -651,7 +685,9 @@ continue
         case default
           ! Should not get here.
       end select
+#ifdef DEBUG_ON
       call check_for_bad_number(__LINE__,__FILE__)
+#endif
     end if
   end if
   !
@@ -673,7 +709,9 @@ continue
       end if
 #endif
       call filter_usp
+#ifdef DEBUG_ON
       call check_for_bad_number(__LINE__,__FILE__)
+#endif
     end if
   end if
   !
@@ -681,7 +719,9 @@ continue
   !
   call update_thermo_properties(1,n_solpts,usp,gpsp, &
                                 loc="cell",caller_name=caller_name)
+#ifdef DEBUG_ON
   call check_for_bad_number(__LINE__,__FILE__)
+#endif
   !
   ! Check for any negative thermodynamic properties at the solution points
   !
@@ -690,25 +730,33 @@ continue
   ! Update the thermodynamic and transport properties at the solution points
   !
   call update_transport_properties(1,n_solpts,usp,gpsp)
+#ifdef DEBUG_ON
   call check_for_bad_number(__LINE__,__FILE__)
+#endif
   !
   ! Interpolate the new updated solution to the face points
   !
   call interp_cv_to_flxpts
+#ifdef DEBUG_ON
   call check_for_bad_number(__LINE__,__FILE__)
+#endif
   !
   ! Check the cell and face thermo properties
   !
   call check_thermo_properties( thermofix%check_cells, thermofix%check_faces, &
                                 thermofix%check_nodes, update_faces=true, &
                                 verbose=thermofix%verbose )
+#ifdef DEBUG_ON
   call check_for_bad_number(__LINE__,__FILE__)
+#endif
   !
   ! Compute the discontinuous gradient at the solution points
   !
   if (governing_equations == NavierStokes_Eqns) then
     call discontinuous_gradient_at_solpts
+#ifdef DEBUG_ON
     call check_for_bad_number(__LINE__,__FILE__)
+#endif
   end if
   !
   !

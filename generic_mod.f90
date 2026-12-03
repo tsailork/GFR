@@ -45,6 +45,14 @@ module generic_mod
   real(wp), save, allocatable :: sum_kedr1(:,:)
   real(wp), save              :: tgv_dimen1(1:7) = zero
   !
+  !.. Module Local Persistent Workspaces ..
+  integer,  save, allocatable :: cell_for_sp_ws(:)
+  real(wp), save, allocatable :: unew_ws(:,:)
+  real(wp), save, allocatable :: uold_ws(:,:)
+  real(wp), save, allocatable :: error_ws(:,:,:)
+  real(wp), save, allocatable :: linf_error_1d_ws(:)
+  real(wp), save, allocatable :: linf_error_2d_ws(:,:)
+  !
 contains
 !
 !###############################################################################
@@ -59,7 +67,7 @@ subroutine compute_residual_error()
   use flowvar_mod,  only : usp,uoldsp
   !
   !.. Local Scalars ..
-  integer  :: k,l,m,n,nc,n1,n2,l1,l2,l3,e1,e2,e3
+  integer  :: ierr,k,l,m,n,nc,n1,n2,l1,l2,l3,e1,e2,e3
   real(wp) :: vol_inv
   !
   integer :: io
@@ -81,12 +89,6 @@ subroutine compute_residual_error()
   ! error(:,:,7) = y-coordinate of sol-pt with max value of error (if 2D or 3D)
   ! error(:,:,8) = z-coordinate of sol-pt with max value of error (if 3D
   !
-  !.. Local Allocatable Arrays ..
-  integer,  allocatable :: cell_for_sp(:)
-  real(wp), allocatable :: unew(:,:)
-  real(wp), allocatable :: uold(:,:)
-  real(wp), allocatable :: error(:,:,:)
-  !
   !. Local Saved Scalars ..
   integer, save :: idx = -1
   !
@@ -107,27 +109,67 @@ continue
   e2 = size(uverr,dim=2) ! nr+5
   e3 = size(uverr,dim=3) ! 2
   !
-  allocate ( error(1:e1,1:e2,1:e3) , source=zero )
-  allocate ( unew(1:n_solpts,1:nq+1) , source=zero )
-  allocate ( uold(1:n_solpts,1:nq+1) , source=zero )
-  allocate ( cell_for_sp(1:n_solpts) , source=0 )
+  if (allocated(error_ws)) then
+    if (size(error_ws,dim=1) /= e1 .or. size(error_ws,dim=2) /= e2 .or. &
+        size(error_ws,dim=3) /= e3) then
+      deallocate ( error_ws , stat=ierr , errmsg=error_message )
+      call alloc_error(pname,"error_ws",2,__LINE__,__FILE__,ierr,error_message)
+    end if
+  end if
+  if (.not. allocated(error_ws)) then
+    allocate ( error_ws(1:e1,1:e2,1:e3) , source=zero , &
+               stat=ierr , errmsg=error_message )
+    call alloc_error(pname,"error_ws",1,__LINE__,__FILE__,ierr,error_message)
+  end if
+  error_ws(1:e1,1:e2,1:e3) = zero
   !
-  !$ACC DATA CREATE(error,unew,uold,cell_for_sp)
+  if (allocated(unew_ws)) then
+    if (size(unew_ws,dim=1) /= n_solpts .or. size(unew_ws,dim=2) /= nq+1) then
+      deallocate ( unew_ws , stat=ierr , errmsg=error_message )
+      call alloc_error(pname,"unew_ws",2,__LINE__,__FILE__,ierr,error_message)
+    end if
+  end if
+  if (.not. allocated(unew_ws)) then
+    allocate ( unew_ws(1:n_solpts,1:nq+1) , source=zero , &
+               stat=ierr , errmsg=error_message )
+    call alloc_error(pname,"unew_ws",1,__LINE__,__FILE__,ierr,error_message)
+  end if
   !
-  !$ACC PARALLEL LOOP GANG &
-  !$ACC&              VECTOR_LENGTH(32) &
-  !$ACC&              PRESENT(cell,cell_for_sp)
-  do nc = 1,ncell
-    n1 = cell(nc)%beg_sp
-    n2 = cell(nc)%end_sp
-    !$ACC LOOP VECTOR
-    do n = n1,n2
-      cell_for_sp(n) = nc
+  if (allocated(uold_ws)) then
+    if (size(uold_ws,dim=1) /= n_solpts .or. size(uold_ws,dim=2) /= nq+1) then
+      deallocate ( uold_ws , stat=ierr , errmsg=error_message )
+      call alloc_error(pname,"uold_ws",2,__LINE__,__FILE__,ierr,error_message)
+    end if
+  end if
+  if (.not. allocated(uold_ws)) then
+    allocate ( uold_ws(1:n_solpts,1:nq+1) , source=zero , &
+               stat=ierr , errmsg=error_message )
+    call alloc_error(pname,"uold_ws",1,__LINE__,__FILE__,ierr,error_message)
+  end if
+  !
+  if (allocated(cell_for_sp_ws)) then
+    if (size(cell_for_sp_ws) /= n_solpts) then
+      deallocate ( cell_for_sp_ws , stat=ierr , errmsg=error_message )
+      call alloc_error(pname,"cell_for_sp_ws",2,__LINE__,__FILE__,ierr,error_message)
+    end if
+  end if
+  if (.not. allocated(cell_for_sp_ws)) then
+    allocate ( cell_for_sp_ws(1:n_solpts) , source=0 , &
+               stat=ierr , errmsg=error_message )
+    call alloc_error(pname,"cell_for_sp_ws",1,__LINE__,__FILE__,ierr,error_message)
+    do nc = 1,ncell
+      n1 = cell(nc)%beg_sp
+      n2 = cell(nc)%end_sp
+      do n = n1,n2
+        cell_for_sp_ws(n) = nc
+      end do
     end do
-  end do
+  end if
   !
-  call get_unew_solpts_gpu(unew)
-  call get_uold_solpts_gpu(uold)
+  !$ACC DATA CREATE(error_ws,unew_ws,uold_ws) COPYIN(cell_for_sp_ws)
+  !
+  call get_unew_solpts_gpu(unew_ws)
+  call get_uold_solpts_gpu(uold_ws)
   !
 !#define OUTPUT_U_ARRAYS
 #ifdef OUTPUT_U_ARRAYS
@@ -153,70 +195,70 @@ continue
   write (fname,201) "unew",itcur
   open (newunit=io,file=fname,status="replace",action="write")
   do n = 1,n_solpts
-    write (io,200) n,(unew(n,m),m=1,size(unew,dim=2))
+    write (io,200) n,(unew_ws(n,m),m=1,size(unew_ws,dim=2))
   end do
   close (io)
   !
   write (fname,201) "uold",itcur
   open (newunit=io,file=fname,status="replace",action="write")
   do n = 1,n_solpts
-    write (io,200) n,(uold(n,m),m=1,size(uold,dim=2))
+    write (io,200) n,(uold_ws(n,m),m=1,size(uold_ws,dim=2))
   end do
   close (io)
 #endif
   !
   if (use_async_for_error) then
-    call compute_error_gpu_async(unew,uold,error(:,:,1))
+    call compute_error_gpu_async(unew_ws,uold_ws,error_ws(:,:,1))
   else
-    call compute_error_gpu(unew,uold,error(:,:,1),1)
+    call compute_error_gpu(unew_ws,uold_ws,error_ws(:,:,1),1)
   end if
   !
-  call get_vnew_solpts_gpu(unew)
-  call get_vold_solpts_gpu(uold)
+  call get_vnew_solpts_gpu(unew_ws)
+  call get_vold_solpts_gpu(uold_ws)
   !
 #ifdef OUTPUT_U_ARRAYS
   write (fname,201) "vnew",itcur
   open (newunit=io,file=fname,status="replace",action="write")
   do n = 1,n_solpts
-    write (io,200) n,(unew(n,m),m=1,size(unew,dim=2))
+    write (io,200) n,(unew_ws(n,m),m=1,size(unew_ws,dim=2))
   end do
   close (io)
   !
   write (fname,201) "vold",itcur
   open (newunit=io,file=fname,status="replace",action="write")
   do n = 1,n_solpts
-    write (io,200) n,(uold(n,m),m=1,size(uold,dim=2))
+    write (io,200) n,(uold_ws(n,m),m=1,size(uold_ws,dim=2))
   end do
   close (io)
 #endif
   !
   if (use_async_for_error) then
-    call compute_error_gpu_async(unew,uold,error(:,:,2))
+    call compute_error_gpu_async(unew_ws,uold_ws,error_ws(:,:,2))
   else
-    call compute_error_gpu(unew,uold,error(:,:,2),2)
+    call compute_error_gpu(unew_ws,uold_ws,error_ws(:,:,2),2)
   end if
   !
   !$ACC PARALLEL LOOP COLLAPSE(2) &
   !$ACC&              VECTOR_LENGTH(32) &
-  !$ACC&              PRESENT(cell,cell_map,error,cell_for_sp)
+  !$ACC&              PRESENT(cell,cell_map,error_ws,cell_for_sp_ws)
   do l = 1,2
     do m = 1,nq+1
-      n = nint(error(m,5,l))
-      nc = cell_for_sp(n)
+      n = nint(error_ws(m,5,l))
+      nc = cell_for_sp_ws(n)
       k = n - cell(nc)%beg_sp + 1
-      error(m,4,l) = real(cell_map(mypnum+1)%loc_to_glb(nc),kind=wp)
-      error(m,5,l) = real(k,kind=wp)
+      error_ws(m,4,l) = real(cell_map(mypnum+1)%loc_to_glb(nc),kind=wp)
+      error_ws(m,5,l) = real(k,kind=wp)
     end do
   end do
   !
-  !$ACC UPDATE SELF(error)
+  !$ACC UPDATE SELF(error_ws)
   !
 !#define DEBUG_WRITE_ITER_OUT
 #ifdef DEBUG_WRITE_ITER_OUT
-  do l = 1,size(error,dim=3)
-    do n = 1,size(error,dim=2)
-      do m = 1,size(error,dim=1)
-        write (*,101) m,n,l,error(m,n,l)
+  do l = 1,size(error_ws,dim=3)
+    do n = 1,size(error_ws,dim=2)
+      do m = 1,size(error_ws,dim=1)
+        write (*,101) m,n,l,error_ws(m,n,l)
       end do
     end do
   end do
@@ -231,8 +273,8 @@ continue
     !
     ! Collect the error information from all processors
     !
-    call mpi_allgather(error,    size(error,kind=int_mpi),mpi_flttyp, &
-                       all_error,size(error,kind=int_mpi),mpi_flttyp, &
+    call mpi_allgather(error_ws, size(error_ws,kind=int_mpi),mpi_flttyp, &
+                       all_error,size(error_ws,kind=int_mpi),mpi_flttyp, &
                        MPI_COMM_WORLD,mpierr)
    !if (mypnum == glb_root) then
    !  do l = 1,2
@@ -287,14 +329,14 @@ continue
     !
     !$ACC PARALLEL LOOP COLLAPSE(3) &
     !$ACC&              VECTOR_LENGTH(32) &
-    !$ACC&              PRESENT(uverr,error)
+    !$ACC&              PRESENT(uverr,error_ws)
     do l = 1,e3
    !do l = 1,size(error,dim=3) ! DOESNT WORK
       do n = 1,e2
    !  do n = 1,size(error,dim=2) ! DOESNT WORK
         do m = 1,e1
    !    do m = 1,size(error,dim=1) ! DOESNT WORK
-          uverr(m,n,l) = error(m,n,l)
+          uverr(m,n,l) = error_ws(m,n,l)
         end do
       end do
     end do
@@ -334,10 +376,6 @@ continue
 #endif
   !
   !$ACC END DATA
-  deallocate ( cell_for_sp )
-  deallocate ( uold )
-  deallocate ( unew )
-  deallocate ( error )
   !
 #ifdef DEBUG_WRITE_ITER_OUT
   write (*,*)
@@ -374,12 +412,9 @@ subroutine compute_error_gpu(unew,uold,error,cv_pv_switch)
   integer,     intent(in) :: cv_pv_switch
   !
   !.. Local Scalars ..
-  integer  :: k,m,n,l1,l2,l3
+  integer  :: ierr,k,m,n,l1,l2,l3
   real(wp) :: linf,lone,ltwo,new_val,old_val,linf_max
   real(wp) :: lone_sum,ltwo_sum
-  !
-  !.. Local Allocatble Arrays ..
-  real(wp), allocatable :: linf_error(:)
   !
   ! error(1:nq+1,:,:) = error value for each flow equation + extra variable
   ! error(:,1) = L1    norm of total error for all solution points
@@ -410,8 +445,18 @@ continue
   !
   call debug_timer(entering_procedure,pname)
   !
-  allocate ( linf_error(1:n_solpts) , source=zero )
-  !$ACC DATA CREATE(linf_error)
+  if (allocated(linf_error_1d_ws)) then
+    if (size(linf_error_1d_ws) < n_solpts) then
+      deallocate ( linf_error_1d_ws , stat=ierr , errmsg=error_message )
+      call alloc_error(pname,"linf_error_1d_ws",2,__LINE__,__FILE__,ierr,error_message)
+    end if
+  end if
+  if (.not. allocated(linf_error_1d_ws)) then
+    allocate ( linf_error_1d_ws(1:n_solpts) , source=zero , &
+               stat=ierr , errmsg=error_message )
+    call alloc_error(pname,"linf_error_1d_ws",1,__LINE__,__FILE__,ierr,error_message)
+  end if
+  !$ACC DATA CREATE(linf_error_1d_ws)
   !
   do m = 1,nq+1
     !
@@ -419,7 +464,7 @@ continue
     ltwo_sum = zero
     !
     !$ACC PARALLEL LOOP REDUCTION(+:lone_sum,ltwo_sum) &
-    !$ACC&              PRESENT(unew,uold,wtdjac,linf_error)
+    !$ACC&              PRESENT(unew,uold,wtdjac,linf_error_1d_ws)
     do n = 1,n_solpts
       !
       new_val = unew(n,m)
@@ -437,20 +482,20 @@ continue
       lone_sum = lone_sum + lone
       ltwo_sum = ltwo_sum + ltwo
       !
-      linf_error(n) = linf
+      linf_error_1d_ws(n) = linf
       !
     end do
     !
-    !$ACC UPDATE SELF(linf_error)
+    !$ACC UPDATE SELF(linf_error_1d_ws)
     !
     linf_max = -huge(zero)
     do n = 1,n_solpts
-      if (linf_error(n) > linf_max) then
-        linf_max = linf_error(n)
+      if (linf_error_1d_ws(n) > linf_max) then
+        linf_max = linf_error_1d_ws(n)
         k = n
       end if
     end do
-   !k = maxloc(linf_error(1:n_solpts),dim=1)
+   !k = maxloc(linf_error_1d_ws(1:n_solpts),dim=1)
     !
 #ifdef DEBUG_WRITE_ITER_OUT
     if (cv_pv_switch == 1) then
@@ -464,7 +509,7 @@ continue
 #endif
     error(m,1) = lone_sum
     error(m,2) = ltwo_sum
-    error(m,3) = linf_error(k)
+    error(m,3) = linf_error_1d_ws(k)
     error(m,5) = real(k,kind=wp)
     error(m,5+l1) = xyz(l1,k)
     error(m,5+l2) = xyz(l2,k)
@@ -475,7 +520,6 @@ continue
   !$ACC UPDATE DEVICE(error)
   !
   !$ACC END DATA
-  deallocate ( linf_error )
   !
   call debug_timer(leaving_procedure,pname)
   !
@@ -495,15 +539,12 @@ subroutine compute_error_gpu_async(unew,uold,error)
   real(wp), intent(inout) :: error(:,:)
   !
   !.. Local Scalars ..
-  integer  :: k,m,n,l1,l2,l3
+  integer  :: ierr,k,m,n,l1,l2,l3
   real(wp) :: lone,ltwo,linf_max
   !
   !.. Local Arrays ..
   real(wp) :: lone_sum(1:nq+1)
   real(wp) :: ltwo_sum(1:nq+1)
-  !
-  !.. Local Allocatble Arrays ..
-  real(wp), allocatable :: linf_error(:,:)
   !
   ! error(1:nq+1,:,:) = error value for each flow equation + extra variable
   ! error(:,1) = L1    norm of total error for all solution points
@@ -526,23 +567,34 @@ continue
   !
   call debug_timer(entering_procedure,pname)
   !
-  allocate ( linf_error(1:n_solpts,1:nq+1) )
-  !$ACC DATA CREATE(linf_error,lone_sum,ltwo_sum)
+  if (allocated(linf_error_2d_ws)) then
+    if (size(linf_error_2d_ws,dim=1) < n_solpts .or. &
+        size(linf_error_2d_ws,dim=2) /= nq+1) then
+      deallocate ( linf_error_2d_ws , stat=ierr , errmsg=error_message )
+      call alloc_error(pname,"linf_error_2d_ws",2,__LINE__,__FILE__,ierr,error_message)
+    end if
+  end if
+  if (.not. allocated(linf_error_2d_ws)) then
+    allocate ( linf_error_2d_ws(1:n_solpts,1:nq+1) , source=zero , &
+               stat=ierr , errmsg=error_message )
+    call alloc_error(pname,"linf_error_2d_ws",1,__LINE__,__FILE__,ierr,error_message)
+  end if
+  !$ACC DATA CREATE(linf_error_2d_ws,lone_sum,ltwo_sum)
   !
   !$ACC PARALLEL LOOP COLLAPSE(2) &
-  !$ACC&              PRESENT(unew,uold,linf_error)
+  !$ACC&              PRESENT(unew,uold,linf_error_2d_ws)
   do m = 1,nq+1
     do n = 1,n_solpts
-      linf_error(n,m) = abs( unew(n,m) - uold(n,m) )
+      linf_error_2d_ws(n,m) = abs( unew(n,m) - uold(n,m) )
     end do
   end do
   !
-  !$ACC UPDATE SELF(linf_error)
+  !$ACC UPDATE SELF(linf_error_2d_ws)
   !
   !$ACC PARALLEL LOOP GANG ASYNC &
   !$ACC&              NUM_GANGS(6) &
   !$ACC&              VECTOR_LENGTH(512) &
-  !$ACC&              PRESENT(wtdjac,linf_error,lone_sum,ltwo_sum)
+  !$ACC&              PRESENT(wtdjac,linf_error_2d_ws,lone_sum,ltwo_sum)
   do m = 1,nq+1
     !
     lone = zero
@@ -550,12 +602,12 @@ continue
     !
     !$ACC LOOP REDUCTION(+:lone,ltwo)
     do n = 1,n_solpts
-     !lone = linf_error(n,m)*wtdjac(n)
-     !ltwo = linf_error(n,m)*lone
+     !lone = linf_error_2d_ws(n,m)*wtdjac(n)
+     !ltwo = linf_error_2d_ws(n,m)*lone
      !lone_sum = lone_sum + lone
      !ltwo_sum = ltwo_sum + ltwo
-      lone = lone + wtdjac(n)*linf_error(n,m)
-      ltwo = ltwo + wtdjac(n)*linf_error(n,m)*linf_error(n,m)
+      lone = lone + wtdjac(n)*linf_error_2d_ws(n,m)
+      ltwo = ltwo + wtdjac(n)*linf_error_2d_ws(n,m)*linf_error_2d_ws(n,m)
     end do
     !
     lone_sum(m) = lone
@@ -571,14 +623,14 @@ continue
     linf_max = -huge(zero)
     !
     do n = 1,n_solpts
-      if (linf_error(n,m) > linf_max) then
-        linf_max = linf_error(n,m)
+      if (linf_error_2d_ws(n,m) > linf_max) then
+        linf_max = linf_error_2d_ws(n,m)
         k = n
       end if
     end do
-   !k = maxloc(linf_error(:,m),dim=1)
+   !k = maxloc(linf_error_2d_ws(:,m),dim=1)
     !
-   !error(m,3) = linf_error(k,m)
+   !error(m,3) = linf_error_2d_ws(k,m)
     error(m,3) = linf_max
     error(m,5) = real(k,kind=wp)
     error(m,5+l1) = xyz(l1,k)
@@ -604,7 +656,6 @@ continue
   !$ACC UPDATE DEVICE(error)
   !
   !$ACC END DATA
-  deallocate ( linf_error )
   !
   call debug_timer(leaving_procedure,pname)
   !

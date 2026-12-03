@@ -24,6 +24,19 @@ module averaging_mod
   !
   type(time_ave_var_t), save, allocatable :: time_ave_var(:)
   !
+  ! Hoisted flags indicating which expensive derived variables are requested
+  logical(lk), save :: ta_need_cyl_vel = fals
+  logical(lk), save :: ta_need_ptot    = fals
+  logical(lk), save :: ta_need_ttot    = fals
+  logical(lk), save :: ta_need_mach    = fals
+  logical(lk), save :: ta_need_ym      = fals
+  !
+  ! Flattened product index descriptors for fast 1/2/3-term unrolling
+  integer, save, allocatable :: ta_nidx(:)
+  integer, save, allocatable :: ta_idx1(:)
+  integer, save, allocatable :: ta_idx2(:)
+  integer, save, allocatable :: ta_idx3(:)
+  !
 contains
 !
 !###############################################################################
@@ -336,6 +349,45 @@ continue
     !
   end do
   !
+  ! Hoist active derived-variable flags and flattened product descriptors
+  ! so the per-timestep averaging loops skip unused sqrt/pow/trig work and
+  ! avoid temporary array-slice allocations in product().
+  !
+  if (allocated(ta_nidx)) deallocate ( ta_nidx )
+  if (allocated(ta_idx1)) deallocate ( ta_idx1 )
+  if (allocated(ta_idx2)) deallocate ( ta_idx2 )
+  if (allocated(ta_idx3)) deallocate ( ta_idx3 )
+  allocate ( ta_nidx(1:nvar) , source=0 , stat=ierr , errmsg=error_message )
+  call alloc_error(pname,"ta_nidx",1,__LINE__,__FILE__,ierr,error_message)
+  allocate ( ta_idx1(1:nvar) , source=1 , stat=ierr , errmsg=error_message )
+  call alloc_error(pname,"ta_idx1",1,__LINE__,__FILE__,ierr,error_message)
+  allocate ( ta_idx2(1:nvar) , source=1 , stat=ierr , errmsg=error_message )
+  call alloc_error(pname,"ta_idx2",1,__LINE__,__FILE__,ierr,error_message)
+  allocate ( ta_idx3(1:nvar) , source=1 , stat=ierr , errmsg=error_message )
+  call alloc_error(pname,"ta_idx3",1,__LINE__,__FILE__,ierr,error_message)
+  !
+  ta_need_cyl_vel = fals
+  ta_need_ptot    = fals
+  ta_need_ttot    = fals
+  ta_need_mach    = fals
+  ta_need_ym      = fals
+  !
+  do m = 1,nvar
+    nv = size(time_ave_var(m)%idx)
+    ta_nidx(m) = nv
+    if (nv >= 1) ta_idx1(m) = time_ave_var(m)%idx(1)
+    if (nv >= 2) ta_idx2(m) = time_ave_var(m)%idx(2)
+    if (nv >= 3) ta_idx3(m) = time_ave_var(m)%idx(3)
+    do l = 1,nv
+      i = time_ave_var(m)%idx(l)
+      if (i == nq+2 .or. i == nq+3) ta_need_cyl_vel = true
+      if (i == nq+4) ta_need_ptot = true
+      if (i == nq+5) ta_need_ttot = true
+      if (ncs > 0 .and. i > nq+7) ta_need_ym = true
+    end do
+  end do
+  ta_need_mach = (ta_need_ptot .or. ta_need_ttot)
+  !
   ! Allocate the local module array used for computing
   ! the current update to the time-averaged variables.
   !
@@ -445,12 +497,13 @@ subroutine update_time_ave_3d(a,b)
   real(wp), intent(in) :: b
   !
   !.. Local Scalars ..
-  integer  :: m,n,nvar
-  real(wp) :: x,x_r,vx_r,vx
-  real(wp) :: y,y_r,vy_r,vy
-  real(wp) :: z,z_r,vz_r,vz
-  real(wp) :: st,ct,theta,gm1,gam_over_gm1
-  real(wp) :: r,p,t,q2,a2,m2,total_cond
+  integer     :: m,n,nvar
+  logical(lk) :: has_mrf
+  real(wp)    :: x,x_r,vx_r,vx
+  real(wp)    :: y,y_r,vy_r,vy
+  real(wp)    :: z,z_r,vz_r,vz
+  real(wp)    :: st,ct,r_yz,inv_ryz,gm1,gam_over_gm1
+  real(wp)    :: r,r_inv,p,t,q2,a2,m2,total_cond,val
   !
   !.. Local Arrays ..
   real(wp) :: ave_var(1:nq+7+ncs)
@@ -468,62 +521,53 @@ continue
   nvar = size(time_ave_var)
   !
   call moving_ref_frame%get_rotation(x_r,y_r,z_r)
+  has_mrf = (x_r /= zero .or. y_r /= zero .or. z_r /= zero)
   !
   ave_var(:) = zero
   !
   do n = 1,n_solpts
     !
-    x = xyz(1,n)
-    y = xyz(2,n)
-    z = xyz(3,n)
-    !
-    if (all([y,z] == zero)) then
-      !
-      st = zero
-      ct = zero
-      !
-    else
-      !
-      theta = atan2(z,y)
-      if (theta < zero) theta = theta + two*pi
-      !
-      st = sin(theta)
-      ct = cos(theta)
-      !
-    end if
-    !
     r = usp(n,nec)
+    r_inv = one/r
     p = gpsp(n,npres)
     t = gpsp(n,ntemp)
     !
     ! Compute the absolute velocity, aspd, Mach, and total conditions from usp
     !
-    vx = usp(n,nmx)/r
-    vy = usp(n,nmy)/r
-    vz = usp(n,nmz)/r
+    vx = usp(n,nmx)*r_inv
+    vy = usp(n,nmy)*r_inv
+    vz = usp(n,nmz)*r_inv
     !
-    q2 = vx*vx + vy*vy + vz*vz
-    a2 = max( gam*p/r , rndoff )
+    if (ta_need_mach) then
+      q2 = vx*vx + vy*vy + vz*vz
+      a2 = max( gam*p*r_inv , rndoff )
+      m2 = q2/a2
+      total_cond = one + half*gm1*m2
+      ! Total pressure
+      if (ta_need_ptot) ave_var(nq+4) = p*(total_cond**gam_over_gm1)
+      ! Total temperature
+      if (ta_need_ttot) ave_var(nq+5) = t*total_cond
+    end if
     !
-    m2 = q2/a2
+    ! Compute the reference frame velocity and relative velocity if MRF is active
     !
-    total_cond = one + half*gm1*m2
-    !
-    ! Compute the reference frame velocity
-    !
-    vx_r = y_r*z - z_r*y
-    vy_r = z_r*x - x_r*z
-    vz_r = x_r*y - y_r*x
-    !
-    ! Compute the relative velocity
-    !
-    vx = vx - vx_r
-    vy = vy - vy_r
-    vz = vz - vz_r
+    if (has_mrf) then
+      x = xyz(1,n)
+      y = xyz(2,n)
+      z = xyz(3,n)
+      vx_r = y_r*z - z_r*y
+      vy_r = z_r*x - x_r*z
+      vz_r = x_r*y - y_r*x
+      vx = vx - vx_r
+      vy = vy - vy_r
+      vz = vz - vz_r
+    end if
     !
     if (ncs > 0) then
       ave_var(1:ncs) = usp(n,1:ncs)
-      ave_var(nq+7+1:nq+7+ncs) = usp(n,1:ncs)/r
+      if (ta_need_ym) then
+        ave_var(nq+7+1:nq+7+ncs) = usp(n,1:ncs)*r_inv
+      end if
     end if
     !
     ! Primitive variables
@@ -536,15 +580,25 @@ continue
     ! Temperature
     ave_var(nq+1) = t
     !
-    ! Radial    instantaneous velocity
-    ave_var(nq+2) = st*vz + ct*vy
-    ! Azimuthal instantaneous velocity
-    ave_var(nq+3) = ct*vz - st*vy
+    ! Cylindrical velocities (algebraic normalization replaces atan2/sin/cos)
+    if (ta_need_cyl_vel) then
+      y = xyz(2,n)
+      z = xyz(3,n)
+      r_yz = sqrt(y*y + z*z)
+      if (r_yz == zero) then
+        st = zero
+        ct = zero
+      else
+        inv_ryz = one/r_yz
+        st = z*inv_ryz
+        ct = y*inv_ryz
+      end if
+      ! Radial    instantaneous velocity
+      ave_var(nq+2) = st*vz + ct*vy
+      ! Azimuthal instantaneous velocity
+      ave_var(nq+3) = ct*vz - st*vy
+    end if
     !
-    ! Total pressure
-    ave_var(nq+4) = p*(total_cond**gam_over_gm1)
-    ! Total temperature
-    ave_var(nq+5) = t*total_cond
     ! Total energy (conserved)
     ave_var(nq+6) = usp(n,nee)
     ! Reserved slot
@@ -555,7 +609,17 @@ continue
     if (ncs > 0) then
       !
       do m = 1,nvar
-        uavesp(n,m) = a*uavesp(n,m) + b*product( ave_var(time_ave_var(m)%idx) )
+        select case (ta_nidx(m))
+          case (1)
+            val = ave_var(ta_idx1(m))
+          case (2)
+            val = ave_var(ta_idx1(m))*ave_var(ta_idx2(m))
+          case (3)
+            val = ave_var(ta_idx1(m))*ave_var(ta_idx2(m))*ave_var(ta_idx3(m))
+          case default
+            val = product( ave_var(time_ave_var(m)%idx) )
+        end select
+        uavesp(n,m) = a*uavesp(n,m) + b*val
       end do
       !
     else
@@ -575,7 +639,17 @@ continue
       ! Update the remaining time-averaged variables
       !
       do m = 2*nq+1,nvar
-        uavesp(n,m) = a*uavesp(n,m) + b*product( ave_var(time_ave_var(m)%idx) )
+        select case (ta_nidx(m))
+          case (1)
+            val = ave_var(ta_idx1(m))
+          case (2)
+            val = ave_var(ta_idx1(m))*ave_var(ta_idx2(m))
+          case (3)
+            val = ave_var(ta_idx1(m))*ave_var(ta_idx2(m))*ave_var(ta_idx3(m))
+          case default
+            val = product( ave_var(time_ave_var(m)%idx) )
+        end select
+        uavesp(n,m) = a*uavesp(n,m) + b*val
       end do
       !
     end if
@@ -608,10 +682,10 @@ subroutine update_time_ave_2d(a,b)
   !
   !.. Local Scalars ..
   integer  :: m,n,nvar
-  real(wp) :: x,x_r,vx
-  real(wp) :: y,y_r,vy
-  real(wp) :: st,ct,theta,gm1,gam_over_gm1
-  real(wp) :: r,p,t,q2,a2,m2,total_cond
+  real(wp) :: x,vx
+  real(wp) :: y,vy
+  real(wp) :: st,ct,r_xy,inv_rxy,gm1,gam_over_gm1
+  real(wp) :: r,r_inv,p,t,q2,a2,m2,total_cond,val
   !
   !.. Local Arrays ..
   real(wp) :: ave_var(1:nq+7+ncs)
@@ -632,41 +706,30 @@ continue
   !
   do n = 1,n_solpts
     !
-    x = xyz(1,n)
-    y = xyz(2,n)
-    !
-    if (all([x,y] == zero)) then
-      !
-      st = zero
-      ct = zero
-      !
-    else
-      !
-      theta = atan2(y,x)
-      if (theta < zero) theta = theta + two*pi
-      !
-      st = sin(theta)
-      ct = cos(theta)
-      !
-    end if
-    !
     r = usp(n,nec)
+    r_inv = one/r
     p = gpsp(n,npres)
     t = gpsp(n,ntemp)
     !
-    vx = usp(n,nmx)/r
-    vy = usp(n,nmy)/r
+    vx = usp(n,nmx)*r_inv
+    vy = usp(n,nmy)*r_inv
     !
-    q2 = vx*vx + vy*vy
-    a2 = max( gam*p/r , rndoff )
-    !
-    m2 = q2/a2
-    !
-    total_cond = one + half*gm1*m2
+    if (ta_need_mach) then
+      q2 = vx*vx + vy*vy
+      a2 = max( gam*p*r_inv , rndoff )
+      m2 = q2/a2
+      total_cond = one + half*gm1*m2
+      ! Total pressure
+      if (ta_need_ptot) ave_var(nq+4) = p*(total_cond**gam_over_gm1)
+      ! Total temperature
+      if (ta_need_ttot) ave_var(nq+5) = t*total_cond
+    end if
     !
     if (ncs > 0) then
       ave_var(1:ncs) = usp(n,1:ncs)
-      ave_var(nq+7+1:nq+7+ncs) = usp(n,1:ncs)/r
+      if (ta_need_ym) then
+        ave_var(nq+7+1:nq+7+ncs) = usp(n,1:ncs)*r_inv
+      end if
     end if
     !
     ! Primitive variables
@@ -678,15 +741,25 @@ continue
     ! Temperature
     ave_var(nq+1) = t
     !
-    ! Radial    instantaneous velocity
-    ave_var(nq+2) = st*vy + ct*vx
-    ! Azimuthal instantaneous velocity
-    ave_var(nq+3) = ct*vy - st*vx
+    ! Cylindrical velocities (algebraic normalization replaces atan2/sin/cos)
+    if (ta_need_cyl_vel) then
+      x = xyz(1,n)
+      y = xyz(2,n)
+      r_xy = sqrt(x*x + y*y)
+      if (r_xy == zero) then
+        st = zero
+        ct = zero
+      else
+        inv_rxy = one/r_xy
+        st = y*inv_rxy
+        ct = x*inv_rxy
+      end if
+      ! Radial    instantaneous velocity
+      ave_var(nq+2) = st*vy + ct*vx
+      ! Azimuthal instantaneous velocity
+      ave_var(nq+3) = ct*vy - st*vx
+    end if
     !
-    ! Total pressure
-    ave_var(nq+4) = p*(total_cond**gam_over_gm1)
-    ! Total temperature
-    ave_var(nq+5) = t*total_cond
     ! Total energy (conserved)
     ave_var(nq+6) = usp(n,nee)
     ! Reserved slot
@@ -695,7 +768,17 @@ continue
     if (ncs > 0) then
       !
       do m = 1,nvar
-        uavesp(n,m) = a*uavesp(n,m) + b*product( ave_var(time_ave_var(m)%idx) )
+        select case (ta_nidx(m))
+          case (1)
+            val = ave_var(ta_idx1(m))
+          case (2)
+            val = ave_var(ta_idx1(m))*ave_var(ta_idx2(m))
+          case (3)
+            val = ave_var(ta_idx1(m))*ave_var(ta_idx2(m))*ave_var(ta_idx3(m))
+          case default
+            val = product( ave_var(time_ave_var(m)%idx) )
+        end select
+        uavesp(n,m) = a*uavesp(n,m) + b*val
       end do
       !
     else
@@ -717,7 +800,17 @@ continue
       ! Update the remaining time-averaged variables
       !
       do m = 2*nq+1,nvar
-        uavesp(n,m) = a*uavesp(n,m) + b*product( ave_var(time_ave_var(m)%idx) )
+        select case (ta_nidx(m))
+          case (1)
+            val = ave_var(ta_idx1(m))
+          case (2)
+            val = ave_var(ta_idx1(m))*ave_var(ta_idx2(m))
+          case (3)
+            val = ave_var(ta_idx1(m))*ave_var(ta_idx2(m))*ave_var(ta_idx3(m))
+          case default
+            val = product( ave_var(time_ave_var(m)%idx) )
+        end select
+        uavesp(n,m) = a*uavesp(n,m) + b*val
       end do
       !
     end if
