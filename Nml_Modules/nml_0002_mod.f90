@@ -854,6 +854,12 @@ subroutine ionml_grid()
   use ovar, only : plot3d_cutfile
   use ovar, only : plot3d_bcsfile
   use ovar, only : grid_scaling_factor
+  use ovar, only : pipe_constrict_enable
+  use ovar, only : pipe_constrict_x_start
+  use ovar, only : pipe_constrict_x_end
+  use ovar, only : pipe_constrict_scale
+  use ovar, only : pipe_constrict_y0
+  use ovar, only : pipe_constrict_z0
   use ovar, only : internal_grid_dof
   use ovar, only : internal_grid_order
   use ovar, only : plot3d_stride_i          => plot3d_i_stride
@@ -873,6 +879,10 @@ subroutine ionml_grid()
   ! GRID INFORMATION
   namelist / nml_grid / grid_scaling_factor, grid_format, grid_file, &
                         plot3d_cutfile, plot3d_bcsfile
+  ! PIPE EXIT DUCT CONSTRICTION OPTIONS
+  namelist / nml_grid / pipe_constrict_enable, pipe_constrict_x_start, &
+                        pipe_constrict_x_end, pipe_constrict_scale, &
+                        pipe_constrict_y0, pipe_constrict_z0
   ! PLOT3D COARSENING OPTIONS
   namelist / nml_grid / plot3d_stride_i, plot3d_stride_j, plot3d_stride_k, &
                         plot3d_stride_all, plot3d_agglomerate_order
@@ -903,6 +913,18 @@ continue
                 plot3d_cutfile                , ''                        )
       call set('Plot3d_BCSfile               ',                           &
                 plot3d_bcsfile                , ''                        )
+      call set('Pipe_Constrict_Enable        ',                           &
+                pipe_constrict_enable         , fals                      )
+      call set('Pipe_Constrict_X_Start       ',                           &
+                pipe_constrict_x_start        , zero                      )
+      call set('Pipe_Constrict_X_End         ',                           &
+                pipe_constrict_x_end          , one                       )
+      call set('Pipe_Constrict_Scale         ',                           &
+                pipe_constrict_scale          , one                       )
+      call set('Pipe_Constrict_Y0            ',                           &
+                pipe_constrict_y0             , zero                      )
+      call set('Pipe_Constrict_Z0            ',                           &
+                pipe_constrict_z0             , zero                      )
       call set('Plot3d_Stride_I              ',                           &
                 plot3d_stride_i               , -1                        )
       call set('Plot3d_Stride_J              ',                           &

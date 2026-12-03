@@ -491,6 +491,8 @@ subroutine check_nml_input_data(input_mode)
   use ovar,   only : plot3d_i_stride, plot3d_j_stride, plot3d_k_stride
   use ovar,   only : plot3d_agglomerate_order
   use ovar,   only : plot3d_cutfile, plot3d_bcsfile, grid_scaling_factor
+  use ovar,   only : pipe_constrict_enable, pipe_constrict_x_start, &
+                     pipe_constrict_x_end, pipe_constrict_scale
   use ovar,   only : interpto_grid_format, interpto_gridfile
   use ovar,   only : interpto_plot3d_all_strides, interpto_plot3d_i_stride
   use ovar,   only : interpto_plot3d_j_stride, interpto_plot3d_k_stride
@@ -801,6 +803,19 @@ continue
   !
   call initialize_geom_solpts(use_qdtr_face_pts)
   call check_for_bad_number(__LINE__,__FILE__)
+  !
+  ! Validate pipe exit duct constriction parameters before reading grid
+  !
+  if (pipe_constrict_enable) then
+    if (pipe_constrict_x_end <= pipe_constrict_x_start) then
+      write (error_message,72) pipe_constrict_x_end, pipe_constrict_x_start
+      call stop_gfr(stop_mpi,pname,__LINE__,__FILE__,error_message)
+    end if
+    if (pipe_constrict_scale <= zero) then
+      write (error_message,73) pipe_constrict_scale
+      call stop_gfr(stop_mpi,pname,__LINE__,__FILE__,error_message)
+    end if
+  end if
   !
   ! Now that we have the name of the grid file and the location
   ! of the flux and solution points, read in the grid file
@@ -1466,6 +1481,10 @@ continue
   !
   70 format('ERROR: Invalid value, ',a,' = ',i0)
   71 format('ERROR: ',a,' is incompatible with ',a)
+  72 format('PIPE CONSTRICTION ERROR: Pipe_Constrict_X_End (',es14.6, &
+            ') must be greater than Pipe_Constrict_X_Start (',es14.6,').')
+  73 format('PIPE CONSTRICTION ERROR: Pipe_Constrict_Scale (',es14.6, &
+            ') must be strictly positive (> 0).')
   !
 end subroutine check_nml_input_data
 !
@@ -2723,6 +2742,7 @@ subroutine read_grid_file()
   use ovar,          only : plot3d_bcsfile
   use ovar,          only : solution_file
   use ovar,          only : correct_cgns_grid_points
+  use ovar,          only : pipe_constrict_enable
   !
   use periodic_mod, only : match_periodic_faces
   !
@@ -2809,6 +2829,13 @@ end block
       call rescale_grid_for_vortex_problems
     end if
  !end if
+  !
+  ! Optionally apply smooth pipe exit duct constriction to grid coordinates
+  ! (in post-GRID_SCALING_FACTOR units) before computing metrics/ordering
+  !
+  if (pipe_constrict_enable) then
+    call constrict_pipe_grid
+  end if
   !
   ! Create the equation indices now that we know the dimension of the grid
   !
@@ -4467,6 +4494,155 @@ continue
   !
 end subroutine rescale_grid_for_vortex_problems
 !
+!###############################################################################
+!###############################################################################
+!###############################################################################
+!
+subroutine constrict_pipe_grid()
+  !
+  !.. Use Statements ..
+  use ovar,        only : pipe_constrict_x_start
+  use ovar,        only : pipe_constrict_x_end
+  use ovar,        only : pipe_constrict_scale
+  use ovar,        only : pipe_constrict_y0
+  use ovar,        only : pipe_constrict_z0
+  use ovar,        only : grid_scaling_factor
+  use geomvar_mod, only : grid, xyz_nodes, xyz
+  !
+  !.. Local Scalars ..
+  integer  :: n_mod_nodes, n_mod_grid, n_mod_xyz, n_modified_pts
+  real(wp) :: xmin_grid, xmax_grid
+  logical(lk) :: have_extents
+  !
+  !.. Local Parameters ..
+  character(len=*), parameter :: pname = "constrict_pipe_grid"
+  !
+continue
+  !
+  call debug_timer(entering_procedure,pname)
+  !
+  n_mod_nodes  = 0
+  n_mod_grid   = 0
+  n_mod_xyz    = 0
+  xmin_grid    = zero
+  xmax_grid    = zero
+  have_extents = fals
+  !
+  if (allocated(xyz_nodes)) then
+    if (size(xyz_nodes,2) > 0) then
+      xmin_grid    = minval(xyz_nodes(1,:))
+      xmax_grid    = maxval(xyz_nodes(1,:))
+      have_extents = true
+    end if
+    call apply_pipe_constriction( xyz_nodes, pipe_constrict_x_start, &
+                                  pipe_constrict_x_end, pipe_constrict_scale, &
+                                  pipe_constrict_y0, pipe_constrict_z0, &
+                                  n_mod_nodes )
+  end if
+  !
+  if (allocated(grid)) then
+    if (allocated(grid%xyz)) then
+      if (.not. have_extents .and. size(grid%xyz,2) > 0) then
+        xmin_grid    = minval(grid%xyz(1,:))
+        xmax_grid    = maxval(grid%xyz(1,:))
+        have_extents = true
+      end if
+      call apply_pipe_constriction( grid%xyz, pipe_constrict_x_start, &
+                                    pipe_constrict_x_end, pipe_constrict_scale, &
+                                    pipe_constrict_y0, pipe_constrict_z0, &
+                                    n_mod_grid )
+    end if
+  end if
+  !
+  if (allocated(xyz)) then
+    if (.not. have_extents .and. size(xyz,2) > 0) then
+      xmin_grid    = minval(xyz(1,:))
+      xmax_grid    = maxval(xyz(1,:))
+      have_extents = true
+    end if
+    call apply_pipe_constriction( xyz, pipe_constrict_x_start, &
+                                  pipe_constrict_x_end, pipe_constrict_scale, &
+                                  pipe_constrict_y0, pipe_constrict_z0, &
+                                  n_mod_xyz )
+  end if
+  !
+  n_modified_pts = max(n_mod_nodes, n_mod_grid, n_mod_xyz)
+  !
+  if (mypnum == glb_root) then
+    write (iout,'(/,a)') " ======================================================================="
+    write (iout,'(a)')   "  PIPE EXIT DUCT CONSTRICTION APPLIED (post-GRID_SCALING_FACTOR units):"
+    write (iout,'(a,es14.6)') "    Pipe_Constrict_X_Start = ", pipe_constrict_x_start
+    write (iout,'(a,es14.6)') "    Pipe_Constrict_X_End   = ", pipe_constrict_x_end
+    write (iout,'(a,es14.6)') "    Pipe_Constrict_Scale   = ", pipe_constrict_scale
+    write (iout,'(a,es14.6,a,es14.6)') "    Pipe_Constrict_(Y0,Z0) = ", &
+                                       pipe_constrict_y0, ", ", pipe_constrict_z0
+    write (iout,'(a,i0,a,i0,a,i0)') &
+      "    Modified points (max / xyz_nodes / grid%xyz) = ", &
+      n_modified_pts, " / ", n_mod_nodes, " / ", n_mod_grid
+    if (n_modified_pts == 0) then
+      write (iout,'(a)') "  *********************************************************************"
+      write (iout,'(a)') "  WARNING: Pipe constriction modified ZERO grid points!"
+      if (have_extents) then
+        write (iout,'(a,es14.6,a,es14.6,a)') &
+          "    Post-scaling grid x-range = [", xmin_grid, ", ", xmax_grid, "]"
+      end if
+      write (iout,'(a,es14.6)') "    Grid_Scaling_Factor       = ", grid_scaling_factor
+      write (iout,'(a)') "    Check that Pipe_Constrict_X_Start/X_End/Y0/Z0 use post-scaling units!"
+      write (iout,'(a)') "  *********************************************************************"
+    end if
+    write (iout,'(a,/)') " ======================================================================="
+  end if
+  !
+  call debug_timer(leaving_procedure,pname)
+  !
+end subroutine constrict_pipe_grid
+!
+!###############################################################################
+!###############################################################################
+!###############################################################################
+!
+pure subroutine apply_pipe_constriction( coords, x_start, x_end, scale_end, &
+                                         y0, z0, n_mod )
+  !
+  !.. Formal Arguments ..
+  real(wp), intent(inout) :: coords(:,:)
+  real(wp), intent(in)    :: x_start
+  real(wp), intent(in)    :: x_end
+  real(wp), intent(in)    :: scale_end
+  real(wp), intent(in)    :: y0
+  real(wp), intent(in)    :: z0
+  integer,  intent(out)   :: n_mod
+  !
+  !.. Local Scalars ..
+  integer  :: n, npts, ndim
+  real(wp) :: inv_dx, x, t, s
+  !
+continue
+  !
+  n_mod = 0
+  ndim  = size(coords,1)
+  npts  = size(coords,2)
+  if (ndim < 2 .or. npts < 1) return
+  !
+  inv_dx = one / (x_end - x_start)
+  !
+  do n = 1, npts
+    x = coords(1,n)
+    if (x > x_start) then
+      t = min(one, max(zero, (x - x_start) * inv_dx))
+      s = one + (scale_end - one) * half * (one - cos(pi * t))
+      coords(2,n) = y0 + s * (coords(2,n) - y0)
+      if (ndim >= 3) then
+        coords(3,n) = z0 + s * (coords(3,n) - z0)
+      end if
+      n_mod = n_mod + 1
+    end if
+  end do
+  !
+end subroutine apply_pipe_constriction
+!
+!###############################################################################
+!###############################################################################
 !###############################################################################
 !
 subroutine create_linear_grid_dt()

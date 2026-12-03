@@ -38,6 +38,12 @@ module nml_0001_mod
   use ovar, only : plot3d_cutfile
   use ovar, only : plot3d_bcsfile
   use ovar, only : grid_scaling_factor
+  use ovar, only : pipe_constrict_enable
+  use ovar, only : pipe_constrict_x_start
+  use ovar, only : pipe_constrict_x_end
+  use ovar, only : pipe_constrict_scale
+  use ovar, only : pipe_constrict_y0
+  use ovar, only : pipe_constrict_z0
   use ovar, only : internal_grid_dof
   use ovar, only : internal_grid_order
   use ovar, only : interpto_grid_format
@@ -1004,6 +1010,10 @@ subroutine ionml_input()
   ! GRID INFORMATION
   namelist / input / grid_format, gridfile, plot3d_cutfile, plot3d_bcsfile, &
                      grid_scaling_factor, internal_grid_dof, internal_grid_order
+  ! PIPE EXIT DUCT CONSTRICTION OPTIONS
+  namelist / input / pipe_constrict_enable, pipe_constrict_x_start, &
+                     pipe_constrict_x_end, pipe_constrict_scale, &
+                     pipe_constrict_y0, pipe_constrict_z0
   ! PLOT3D COARSENING OPTIONS
   namelist / input / plot3d_i_stride, plot3d_j_stride, plot3d_k_stride, &
                      plot3d_all_strides, plot3d_agglomerate_order, &
@@ -1345,6 +1355,20 @@ continue
                 internal_grid_dof                 , 0                        )
       call set('Internal_Grid_Order              ',                          &
                 internal_grid_order               ,-1                        )
+      !}}}
+!{{{  ! PIPE EXIT DUCT CONSTRICTION OPTIONS
+      call set('Pipe_Constrict_Enable            ',                          &
+                pipe_constrict_enable             , fals                     )
+      call set('Pipe_Constrict_X_Start           ',                          &
+                pipe_constrict_x_start            , zero                     )
+      call set('Pipe_Constrict_X_End             ',                          &
+                pipe_constrict_x_end              , one                      )
+      call set('Pipe_Constrict_Scale             ',                          &
+                pipe_constrict_scale              , one                      )
+      call set('Pipe_Constrict_Y0                ',                          &
+                pipe_constrict_y0                 , zero                     )
+      call set('Pipe_Constrict_Z0                ',                          &
+                pipe_constrict_z0                 , zero                     )
       !}}}
 !{{{  ! PLOT3D COARSENING OPTIONS
       call set('Plot3d_I_Stride                  ',                          &
