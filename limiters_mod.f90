@@ -807,6 +807,10 @@ continue
     this_geom = cell(nc)%geom   ! geometry of this cell
     this_order = cell(nc)%order ! order of this cell
     !
+    if (.not. allocated(filter(this_geom,this_order)%limiter)) then
+      cycle filt_cell_loop
+    end if
+    !
     ! Store a copy of usp for this cell because the individual
     ! solutions at the solution points within the cell will be
     ! altered during the projection computation.
@@ -974,6 +978,10 @@ continue
     this_geom = cell(nc)%geom   ! geometry of this cell
     this_order = cell(nc)%order ! order of this cell
     !
+    if (.not. allocated(filter(this_geom,this_order)%limiter)) then
+      cycle filt_cell_loop
+    end if
+    !
     ! Store a copy of usp for this cell because the individual
     ! solutions at the solution points within the cell will be
     ! altered during the projection computation.
@@ -1128,6 +1136,10 @@ continue
     this_geom = cell(nc)%geom   ! geometry of this cell
     this_order = cell(nc)%order ! order of this cell
     !
+    if (.not. allocated(filter(this_geom,this_order)%limiter)) then
+      cycle filt_cell_loop
+    end if
+    !
     ! Store a copy of usp for this cell because the individual
     ! solutions at the solution points within the cell will be
     ! altered during the projection computation.
@@ -1274,6 +1286,10 @@ continue
     !
     this_geom = cell(nc)%geom   ! geometry of this cell
     this_order = cell(nc)%order ! order of this cell
+    !
+    if (.not. allocated(filter(this_geom,this_order)%limiter)) then
+      cycle filt_cell_loop
+    end if
     !
     ! Store a copy of usp for this cell because the individual
     ! solutions at the solution points within the cell will be

@@ -277,6 +277,8 @@ module ovar
     real(wp)    :: min_pressure    = 10000._wp  !< [Pa]
     real(wp)    :: min_temperature =   100._wp  !< [K]
     real(wp)    :: min_density     =  0.001_wp  !< [kg/m3]
+    real(wp)    :: max_temperature = 15000._wp  !< [K] (<= 0 disables)
+    real(wp)    :: max_mach        =    25._wp  !< [-] (<= 0 disables)
   end type thermofix_t
   !
   ! entropy_limiter_t
@@ -286,8 +288,10 @@ module ovar
     integer     :: Interpolant  = ENTLIM_FUN__LinearLvIhme
     real(wp)    :: Tolerance    = eps3
     logical(lk) :: Check_Faces  = fals
-   !logical(lk) :: Check_Nodes  = fals
+    logical(lk) :: Check_Nodes  = fals
    !logical(lk) :: Check_Global = fals
+    logical(lk) :: Jump_Gating  = fals
+    real(wp)    :: Jump_Tol     = 0.05_wp
   end type entropy_limiter_t
   !
   ! positivity_t

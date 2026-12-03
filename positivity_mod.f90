@@ -41,7 +41,7 @@ contains
 ! //////////////////////////////////////////////////////////////////////////// !
 ! \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\ !
 !
-subroutine positivity_preserving_limiter(nst)
+subroutine positivity_preserving_limiter(nst, keep_cell_ave)
   ! Apply limiters on thermodynamic quantities
   !
   !.. Use Statements ..
@@ -58,12 +58,13 @@ subroutine positivity_preserving_limiter(nst)
   use thermo_mod,   only : update_thermo_properties
   !
   !.. Input ..
-  integer, intent(in)   :: nst
+  integer,     intent(in)           :: nst
+  logical(lk), intent(in), optional :: keep_cell_ave
   !
   !.. Local Scalars ..
   real(wp)    :: dens_tolerance, U_tolerance, limpres
   integer     :: imarker,ierr
-  logical(lk) :: do_lim_flxpts, clipped_species
+  logical(lk) :: do_lim_flxpts, clipped_species, keep_ave
   !
   character(len=*), parameter :: pname = "positivity_preserving_limiter"
   !
@@ -81,6 +82,8 @@ subroutine positivity_preserving_limiter(nst)
   imarker = get_marker_index(nst)
   do_lim_flxpts = true ! Checking face points is needed for robustness
   clipped_species = fals
+  keep_ave = fals
+  if (present(keep_cell_ave)) keep_ave = keep_cell_ave
   !
   ! ___________________________________
   ! >>> Get Cell Average quantities <<<
@@ -147,16 +150,11 @@ subroutine positivity_preserving_limiter(nst)
   call limit_cv_by_pressure(usp,gpsp,cell_ave_sol,cell_ave_gp,&
     limpres,do_lim_flxpts,facegpsp,faceusp,positivity_limiter_theta(:,imarker))
   !
-  ! Deallocate the cell_ave_sol and cell_ave_gp arrays
-  !#############################################################################
-  !#############################################################################
-  !#############################################################################
-  ! NOTE: Not sure if this is needed
-  !#############################################################################
-  !#############################################################################
-  !#############################################################################
-  !
-  call deallocate_cell_ave()
+  ! Deallocate the cell_ave_sol and cell_ave_gp arrays unless the caller
+  ! requested keeping them for downstream reuse (e.g., entropy limiting).
+  if (.not. keep_ave) then
+    call deallocate_cell_ave()
+  end if
   !
 end subroutine positivity_preserving_limiter
 !

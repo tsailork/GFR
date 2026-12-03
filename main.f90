@@ -763,6 +763,12 @@ continue
     call update_thermo_properties(1,n_bnd_flxpts,faceusp,facegpsp, &
                                   caller_name=pname)
     call check_for_bad_number(__LINE__)
+    if (n_flxpts > n_bnd_flxpts) then
+      call update_thermo_properties(n_bnd_flxpts+1,n_flxpts, &
+                                    faceusp(:,:,2),facegpsp(:,:,2), &
+                                    loc="face",caller_name=pname)
+      call check_for_bad_number(__LINE__)
+    end if
     call update_transport_properties(1,n_bnd_flxpts,faceusp,facegpsp)
     call check_for_bad_number(__LINE__)
     !

@@ -473,7 +473,8 @@ subroutine find_bad_thermo_cells(check_cells,check_faces,check_nodes,bad_cell, &
   !.. Use Statements ..
   use geomvar_mod,     only : ncell,cell,face
   use flowvar_mod,     only : usp,gpsp,faceusp,facegpsp
-  use ovar,            only : thermofix,rhoref,tref,aref
+  use ovar,            only : thermofix,rhoref,tref,aref,gam
+  use eqn_idx_mod,     only : ngamm
   use thermo_mod,      only : update_thermo_properties
   use order_mod,       only : maxSP
   use mlp_mod,         only : interp_cv_to_nodepts
@@ -505,6 +506,8 @@ subroutine find_bad_thermo_cells(check_cells,check_faces,check_nodes,bad_cell, &
   integer :: nc,n0,n1,n2,np,n,m
   integer :: ncf,nf,sf,f1,f2
   real(wp) :: min_dens_limit,min_pres_limit,min_temp_limit
+  real(wp) :: max_temp_limit,max_mach_sq,gamm_pt,mach_sq
+  logical(lk) :: check_max_mach
   !
 continue
   !
@@ -521,6 +524,17 @@ continue
   min_dens_limit = thermofix%min_density / rhoref
   min_temp_limit = thermofix%min_temperature / tref
   min_pres_limit = thermofix%min_pressure / (rhoref*aref*aref)
+  if (thermofix%max_temperature > zero) then
+    max_temp_limit = thermofix%max_temperature / tref
+  else
+    max_temp_limit = huge(one)
+  end if
+  check_max_mach = (thermofix%max_mach > zero)
+  if (check_max_mach) then
+    max_mach_sq = thermofix%max_mach * thermofix%max_mach
+  else
+    max_mach_sq = huge(one)
+  end if
   !
   loop_cells: &
   do nc = 1, ncell
@@ -544,9 +558,23 @@ continue
         do n = n1,n2
           if ( gpsp(n,npres) <= min_pres_limit .or. &
                gpsp(n,ntemp) <= min_temp_limit .or. &
+               gpsp(n,ntemp) >= max_temp_limit .or. &
                 usp(n,nec)   <= min_dens_limit ) then
             bad_cell_found = true
             cycle loop_cells
+          end if
+          if (check_max_mach) then
+            if (ncs > 0) then
+              gamm_pt = gpsp(n,ngamm)
+            else
+              gamm_pt = gam
+            end if
+            mach_sq = dot_product(usp(n,nmb:nme), usp(n,nmb:nme)) / &
+                      max(gamm_pt * gpsp(n,npres) * usp(n,nec), rndoff)
+            if (mach_sq >= max_mach_sq) then
+              bad_cell_found = true
+              cycle loop_cells
+            end if
           end if
         end do loop_vol_points ! n
       end if ! check_cells
@@ -563,12 +591,28 @@ continue
           f2  = face(nf)%end_fp
           loop_face_points: &
           do n = f1,f2
-            ! Test face points of this cell for negative values.
+            ! Test face points of this cell for out-of-bounds values.
             if ( facegpsp(n,npres,sf) <= min_pres_limit .or. &
                  facegpsp(n,ntemp,sf) <= min_temp_limit .or. &
+                 facegpsp(n,ntemp,sf) >= max_temp_limit .or. &
                   faceusp(n,nec  ,sf) <= min_dens_limit ) then
               bad_face_found = true
               cycle loop_cells
+            end if
+            if (check_max_mach) then
+              if (ncs > 0) then
+                gamm_pt = facegpsp(n,ngamm,sf)
+              else
+                gamm_pt = gam
+              end if
+              mach_sq = dot_product(faceusp(n,nmb:nme,sf), &
+                                    faceusp(n,nmb:nme,sf)) / &
+                        max(gamm_pt * facegpsp(n,npres,sf) * &
+                            faceusp(n,nec,sf), rndoff)
+              if (mach_sq >= max_mach_sq) then
+                bad_face_found = true
+                cycle loop_cells
+              end if
             end if
           end do loop_face_points ! n
         end do loop_faces ! ncf
@@ -587,14 +631,30 @@ continue
                                       thiscell_nodeusp,thiscell_nodegpsp, &
                                       loc='node',caller_name=pname)
         !
-        ! Test node points of this cell for negative values.
+        ! Test node points of this cell for out-of-bounds values.
         loop_node_points : &
         do n = 1,num_cell_nodes
           if ( thiscell_nodegpsp(n,npres) <= min_pres_limit .or. &
                thiscell_nodegpsp(n,ntemp) <= min_temp_limit .or. &
+               thiscell_nodegpsp(n,ntemp) >= max_temp_limit .or. &
                 thiscell_nodeusp(n,nec)   <= min_dens_limit ) then
             bad_node_found = true
             cycle loop_cells
+          end if
+          if (check_max_mach) then
+            if (ncs > 0) then
+              gamm_pt = thiscell_nodegpsp(n,ngamm)
+            else
+              gamm_pt = gam
+            end if
+            mach_sq = dot_product(thiscell_nodeusp(n,nmb:nme), &
+                                  thiscell_nodeusp(n,nmb:nme)) / &
+                      max(gamm_pt * thiscell_nodegpsp(n,npres) * &
+                          thiscell_nodeusp(n,nec), rndoff)
+            if (mach_sq >= max_mach_sq) then
+              bad_node_found = true
+              cycle loop_cells
+            end if
           end if
         end do loop_node_points ! n
         !
