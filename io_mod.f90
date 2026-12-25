@@ -2798,7 +2798,7 @@ continue
     end if
   end if
   !
-  if (correct_cgns_grid_points) then
+  if (correct_cgns_grid_points .and. grid_format == CGNS_Format) then
     call check_ho_points_are_equal_distance
   end if
   !

@@ -52,9 +52,11 @@ continue
   !
   ! Remove the substring "BC" from the beginning of the string
   !
-  if (text(1:2) == "BC") then
-    text = text(3:len_trim(text))
-    ne = len_trim(text)
+  if (ne >= 2) then
+    if (text(1:2) == "BC") then
+      text = text(3:len_trim(text))
+      ne = len_trim(text)
+    end if
   end if
   !
   ! Change the substring "SUPERSONIC" TO "SUP" if it exists
