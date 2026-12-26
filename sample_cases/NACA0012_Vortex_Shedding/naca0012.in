@@ -1,0 +1,67 @@
+&nml_version
+  Namelist_Version                  =  2
+/
+&nml_grid
+  Grid_Scaling_Factor               =  1.0
+  Grid_Format                       =  2     ! 2=Gmsh (MSH 4.1 binary/ASCII or legacy MSH 2.2)
+  Grid_File                         = '../grid_files/naca0012_aoa10.Q2.msh'
+/
+&nml_reference
+  Mach                              =  0.25
+  Reynolds                          =  1000.0
+  Gamma                             =  1.4
+  Temperature                       =  300.0
+  Pressure                          =  101325.0
+  AoA_Alpha                         =  0.0   ! Airfoil is rotated 10 deg in the mesh
+  Prandtl                           =  0.72
+/
+&nml_physics
+  Governing_Equations               =  2     ! 2=Navier-Stokes equations
+/
+&nml_initialization
+  Initialization                    =  1     ! 1=Generic_MeanFlow (uniform freestream)
+/
+&nml_timestep
+  Runge_Kutta_Scheme                =  3     ! 3=SSP3 (RK3)
+  Num_Timesteps                     =  500000
+  Final_Time                        =  0.2074 ! ~18 convective times (c/U_inf = 0.01152 s)
+  Timestep_Type                     =  1     ! 1=Global CFL condition
+  CFL                               =  2.0
+  CFL_Ramping_Beg                   =  0.3
+  CFL_Ramping_End                   =  2.0
+  CFL_Ramping_Iterations            =  300
+/
+&nml_numerics
+  All_Orders                        =  3     ! P3 solution, 4th-order accuracy
+  All_Points                        =  1     ! 1=Legendre-Gauss points
+/
+&nml_limiter
+  Positivity%Option                 =  1     ! 1=Exact quadratic positivity limiter
+  Entropy_Limiter%Option            =  2     ! 2=2-stage homotopy scaled-filter entropy limiter
+  Entropy_Limiter%Jump_Gating       =  T     ! Enable insensitive jump gating (10% jump)
+  Entropy_Limiter%Jump_Tol          =  0.10
+  Entropy_Limiter%Check_Faces       =  T
+  Entropy_Limiter%Check_Nodes       =  T
+/
+&nml_output
+  Time_Scaling_Factor               =  1.0
+  Display_Interval                  =  500
+  Residual_Interval                 =  500
+  Restart_Interval                  =  25000
+  Output_Frequency                  =  0.01152 ! 1 CGNS snapshot per convective time c/U_inf
+  Probes_Collection_Interval        =  20
+  Probes_Write_Interval             =  200
+  Point_Probes(1)%XYZ               =  1.5, -0.05, 0.0
+  Point_Probes(2)%XYZ               =  2.0, -0.05, 0.0
+  Point_Probes(3)%XYZ               =  3.0, -0.05, 0.0
+  Point_Probes(4)%XYZ               =  4.5, -0.05, 0.0
+/
+&nml_output_variables
+  Vorticity                         =  T
+  Qcriterion                        =  T
+  Temperature                       =  T
+  Marker_Variables                  =  T
+/
+&nml_debug
+  Output_Limiter_Statistics         =  T
+/

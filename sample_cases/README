@@ -420,3 +420,40 @@ How to run this case:
               prompt> cd LES_Flow_over_Cylinder
               prompt> [MPI COMMAND] gfr cylinder.in
 
+################################################################################
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%%%%%   NACA 0012 Airfoil Vortex Shedding (Gmsh MSH 4.1)  %%%%%
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+ Input File : NACA0012_Vortex_Shedding/naca0012.in
+  Grid File : grid_files/naca0012_aoa10.Q2.msh (Gmsh 5.0.0 Binary MSH 4.1)
+  Generator : NACA0012_Vortex_Shedding/generate_naca0012_q2.py
+
+Recommended
+ # of MPI
+ processes  : 1-32
+
+Description : This test case simulates 2D laminar compressible Navier-Stokes
+              flow over a closed-trailing-edge NACA 0012 airfoil at 10 deg
+              angle of attack, Re_c = 1000, and M_inf = 0.25 using a curved
+              Q2 mixed mesh (255 Quad-9 boundary-layer cells + 2,602 Tria-6
+              wake/farfield cells = 2,857 cells, 30,100 P3 solution points)
+              generated with Gmsh 5.0.0 in native Binary MSH 4.1 format.
+
+              The simulation runs at P3 (4th-order) with SSP3 (RK3) time
+              integration (CFL = 2.0), exact quadratic positivity limiting
+              (Positivity%Option = 1), and 2-stage homotopy scaled-filter
+              entropy limiting with 10% jump gating (Entropy_Limiter%Option = 2,
+              Jump_Gating = T, Jump_Tol = 0.10). By t* = t U_inf / c = 18.0,
+              the wake develops a clean periodic von Karman vortex street with
+              Strouhal number St = f c / U_inf ~ 0.82 (literature 0.78-0.85),
+              recorded via four wake point probes (x/c = 1.5, 2.0, 3.0, 4.5).
+
+    Runtime : Reaching t* = 18.0 (62,000 iterations) takes ~21 minutes on
+              4 CPU cores (Intel oneAPI ifx + Intel MPI).
+
+How to run this case:
+              prompt> cd NACA0012_Vortex_Shedding
+              prompt> [MPI COMMAND] gfr naca0012.in
+
