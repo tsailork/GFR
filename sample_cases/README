@@ -457,3 +457,48 @@ How to run this case:
               prompt> cd NACA0012_Vortex_Shedding
               prompt> [MPI COMMAND] gfr naca0012.in
 
+################################################################################
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%%%%%   3D Wall-Mounted Hemisphere (Gmsh 5.0 3D BL, MSH 4.1) %%%%%
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+ Input File : Hemisphere_On_Wall/hemisphere_p1.in (P1 spin-up)
+              Hemisphere_On_Wall/hemisphere_p3_restart.in (P3 continuation)
+  Grid File : grid_files/hemisphere_wall.Q2.msh (Gmsh 5.0.0 Binary MSH 4.1)
+  Generator : Hemisphere_On_Wall/generate_hemisphere_q2.py
+
+Recommended
+ # of MPI
+ processes  : 4-64
+
+Description : 3D laminar compressible Navier-Stokes flow over a half-span
+              wall-mounted hemisphere (D = 1.0, base fillet r_f = 0.15) on a
+              flat floor at Re_D = 400 and M_inf = 0.25. The curved Q2 mesh
+              (10,803 cells: 4,920 Prism-18 in a 5-layer extruded BL +
+              5,883 Tet-10 outer volume, 0 pyramids; 53,052 P1 DOFs /
+              314,460 P3 DOFs) is generated with Gmsh 5.0.0 in native Binary
+              MSH 4.1 format using geo.extrudeBoundaryLayer off triangular
+              walls (Algorithm = 6) and HXT volume meshing (Algorithm3D = 10).
+
+              Boundary physical groups map directly to GFR BCs: ADIABATIC
+              (dome, fillet, floor), SYMMETRY (y = 0), and CHARACTERISTIC
+              (farfield). Run the P1 spin-up to t* = 6.0 (CFL = 0.5, RK3),
+              then restart at P3 to t* = 16.0 (CFL = 4.0, RK3,
+              Positivity%Option = 1, Entropy_Limiter%Option = 2 with 10%
+              jump gating). The flow converges to a steady laminar 3D
+              horseshoe + arch-vortex wake (x_sep/D = -0.82, L_r/D = 1.77,
+              C_p,stag = 0.58).
+
+    Runtime : On 4 CPU cores (Intel oneAPI ifx + Intel MPI): P1 spin-up to
+              t* = 6.0 takes ~32 min; P3 continuation takes ~1.7 h per T*.
+              Note: set `ulimit -s unlimited` on Linux before running parallel
+              CGNS output at P3.
+
+How to run this case:
+              prompt> cd Hemisphere_On_Wall
+              prompt> ulimit -s unlimited
+              prompt> [MPI COMMAND] gfr hemisphere_p1.in
+              prompt> [MPI COMMAND] gfr hemisphere_p3_restart.in
+
+
