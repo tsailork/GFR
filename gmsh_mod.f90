@@ -1,6 +1,7 @@
 module gmsh_mod
   !
   !.. Use Statements ..
+  use iso_fortran_env, only : int32,int64,real64
   use module_kind_types
   use geomvar_mod, only : grid
   use geomvar_mod, only : elem_t
@@ -21,6 +22,7 @@ module gmsh_mod
   end interface gmsh_element_properties
   !
   public :: read_gmsh_gridfile
+  public :: broadcast_grid_dt_gmsh
   public :: gmsh_element_properties
   public :: gmsh_memory_usage
   !
@@ -570,6 +572,37 @@ module gmsh_mod
     integer, allocatable, dimension(:) :: cells
   end type phys_t
   !
+  type entity_dim_map_t
+    integer :: count = 0
+    integer(int64), allocatable :: entity_tags(:)
+    integer,        allocatable :: phys_tags(:)
+    integer,        allocatable :: nphys(:)
+  end type entity_dim_map_t
+  !
+  type tag_map_t
+    integer :: mode = 0 ! 0=dense(1..n), 1=direct(min..max), 2=sorted bsearch
+    integer :: count = 0
+    integer(int64) :: min_tag = 0_int64
+    integer(int64) :: max_tag = 0_int64
+    integer,        allocatable :: direct(:)
+    integer(int64), allocatable :: keys(:)
+    integer,        allocatable :: vals(:)
+  end type tag_map_t
+  !
+  integer, parameter :: GMSH_STREAM_BUF_SIZE = 65536
+  !
+  type stream_buf_t
+    character(len=GMSH_STREAM_BUF_SIZE) :: buf = ""
+    integer(int64) :: buf_start_pos = 1_int64
+    integer(int64) :: file_size = -1_int64
+    integer :: buf_len = 0
+    integer :: buf_idx = 1
+  end type stream_buf_t
+  !
+  ! Threshold for direct tag_to_idx allocation (~256 MB at 4 bytes/entry)
+  !
+  integer(int64), parameter :: GMSH_DIRECT_TAG_MAP_MAX = 67108864_int64
+  !
   ! ################################
   ! ###  Module Local Variables  ###
   ! ################################
@@ -578,8 +611,17 @@ module gmsh_mod
   logical(lk), save :: nodes_successful
   logical(lk), save :: elements_successful
   logical(lk), save :: physicalnames_successful
+  logical(lk), save :: entities_successful
+  logical(lk), save :: gmsh_is_binary
+  logical(lk), save :: gmsh_is_v41
+  logical(lk), save :: gmsh_swap_endian
+  logical(lk), save :: need_default_interior
   !
   integer, save :: iogmsh
+  integer, save :: gmsh_file_type
+  integer, save :: gmsh_data_size
+  integer, save :: default_interior_phys_id
+  integer(int64), save :: gmsh_nvol_entities
   !
   ! ###################################
   ! ###  Module Allocatable Arrays  ###
@@ -587,6 +629,9 @@ module gmsh_mod
   !
  !type(elem_t), allocatable, dimension(:) :: cell_data
   type(phys_t), allocatable, dimension(:) :: phys_grps
+  type(entity_dim_map_t), save :: entity_maps(1:3)
+  type(tag_map_t),        save :: node_tag_map
+  type(stream_buf_t),     save :: gmsh_sbuf
   !
 contains
 !
@@ -615,102 +660,123 @@ continue
   nodes_successful = fals
   elements_successful = fals
   physicalnames_successful = fals
+  entities_successful = fals
+  gmsh_is_binary = fals
+  gmsh_is_v41 = fals
+  gmsh_swap_endian = fals
+  need_default_interior = fals
+  default_interior_phys_id = 0
+  gmsh_file_type = 0
+  gmsh_data_size = 8
+  gmsh_nvol_entities = 0_int64
   !
-  ! Open the grid file
+  ! Read and parse the GMSH grid file on global root only (CGNS parity),
+  ! then broadcast grid%xyz, grid%elem, and solver geometry arrays if ncpu > 1.
   !
-  open (newunit=iogmsh,file=gridfile,status="old",action="read", &
-                       position="rewind",iostat=ierr,iomsg=error_message)
-  call io_error(pname,gridfile,1,__LINE__,__FILE__,ierr,error_message)
-  !
-  ! Reading the grid file sections, looping until reaching the end of the file
-  !
-  do
+  if (mypnum == glb_root) then
     !
-    call find_gmsh_section(section_header,end_of_file)
+    ! Open the grid file to inspect $MeshFormat version
     !
-    ! If the end_of_file flag was set, exit the read loop
+    open (newunit=iogmsh,file=gridfile,status="old",action="read", &
+                         position="rewind",iostat=ierr,iomsg=error_message)
+    call io_error(pname,gridfile,1,__LINE__,__FILE__,ierr,error_message)
     !
-    if (end_of_file) exit
+    ! Peek $MeshFormat to detect MSH 4.1 vs legacy MSH 2.2
     !
-    ! Read the next section based on the section header
+    block
+      real(wp) :: peek_ver
+      integer  :: peek_type,peek_size,peek_ierr,peek_vx10
+      logical(lk) :: is_v41
+      is_v41 = fals
+      do
+        call find_gmsh_section(section_header,end_of_file)
+        if (end_of_file) exit
+        if (section_header == "MESHFORMAT") then
+          read (iogmsh,*,iostat=peek_ierr) peek_ver,peek_type,peek_size
+          if (peek_ierr == 0) then
+            peek_vx10 = nint(peek_ver * ten)
+            if (peek_vx10 == 41) then
+              is_v41 = true
+            end if
+          end if
+          exit
+        end if
+      end do
+      if (is_v41) then
+        close (iogmsh,iostat=ierr,iomsg=error_message)
+        call io_error(pname,gridfile,2,__LINE__,__FILE__,ierr,error_message)
+        call read_gmsh_v41_gridfile(gridfile,peek_type,peek_size)
+      else
+        rewind (iogmsh,iostat=ierr,iomsg=error_message)
+        call io_error(pname,gridfile,1,__LINE__,__FILE__,ierr,error_message)
+        !
+        ! Reading the legacy MSH 2.2 grid file sections until EOF
+        !
+        do
+          call find_gmsh_section(section_header,end_of_file)
+          if (end_of_file) exit
+          if (section_header == "MESHFORMAT") then
+            call read_gmsh_section_meshformat
+          else if (section_header == "NODES") then
+            call read_gmsh_section_nodes
+          else if (section_header == "ELEMENTS") then
+            call read_gmsh_section_elements
+          else if (section_header == "PHYSICALNAMES") then
+            call read_gmsh_section_physicalnames
+          else if (section_header == "PERIODIC") then
+            call read_gmsh_section_periodic
+          else if (section_header == "NODEDATA") then
+            call read_gmsh_section_nodedata
+          else if (section_header == "ELEMENTDATA") then
+            call read_gmsh_section_elementdata
+          else if (section_header == "ELEMENTNODEDATA") then
+            call read_gmsh_section_elementnodedata
+          else if (section_header == "INTERPOLATIONSCHEME") then
+            call read_gmsh_section_interpolationscheme
+          else if (section_header == "COMMENTS") then
+            call read_gmsh_section_comments
+          else
+            cycle
+          end if
+        end do
+        !
+        if ( .not. meshformat_successful ) then
+          write (error_message,2)
+          call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+        else if ( .not. nodes_successful ) then
+          write (error_message,3)
+          call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+        else if ( .not. elements_successful ) then
+          write (error_message,4)
+          call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+        else if ( .not. physicalnames_successful ) then
+          write (error_message,5)
+          call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+        else
+          close (iogmsh,iostat=ierr,iomsg=error_message)
+          call io_error(pname,gridfile,2,__LINE__,__FILE__,ierr,error_message)
+        end if
+      end if
+    end block
     !
-    if (section_header == "MESHFORMAT") then
-      call read_gmsh_section_meshformat
-    else if (section_header == "NODES") then
-      call read_gmsh_section_nodes
-    else if (section_header == "ELEMENTS") then
-      call read_gmsh_section_elements
-    else if (section_header == "PHYSICALNAMES") then
-      call read_gmsh_section_physicalnames
-    else if (section_header == "PERIODIC") then
-      call read_gmsh_section_periodic
-    else if (section_header == "NODEDATA") then
-      call read_gmsh_section_nodedata
-    else if (section_header == "ELEMENTDATA") then
-      call read_gmsh_section_elementdata
-    else if (section_header == "ELEMENTNODEDATA") then
-      call read_gmsh_section_elementnodedata
-    else if (section_header == "INTERPOLATIONSCHEME") then
-      call read_gmsh_section_interpolationscheme
-    else if (section_header == "COMMENTS") then
-      call read_gmsh_section_comments
-    else
-      !
-      ! The section header wasnt recognized so continue reading
-      ! the grid file until a valid section header is found
-      !
-      cycle
-      !
-    end if
+    ! Finish creating the arrays defining the grid geometry.
+    ! bface, nodes_of_cell_ptr, nodes_of_cell, etc.
     !
-  end do
-  !
-  ! Check that all the necessary sections were successfully read
-  !
-  if ( .not. meshformat_successful ) then
+    call create_solver_geom_arrays_gmsh
     !
-    write (error_message,2)
-    call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+    ! Deallocate temporary module arrays before broadcasting
     !
-  else if ( .not. nodes_successful ) then
-    !
-    write (error_message,3)
-    call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
-    !
-  else if ( .not. elements_successful ) then
-    !
-    write (error_message,4)
-    call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
-    !
-  else if ( .not. physicalnames_successful ) then
-    !
-    write (error_message,5)
-    call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
-    !
-  else
-    !
-    ! We are done reading the grid file so close it
-    !
-    close (iogmsh,iostat=ierr,iomsg=error_message)
-    call io_error(pname,gridfile,2,__LINE__,__FILE__,ierr,error_message)
+    call cleanup_gmsh_temp_arrays(pname)
     !
   end if
   !
-  ! Finish creating the arrays defining the grid geometry.
-  ! bface, nodes_of_cell_ptr, nodes_of_cell, etc.
+  ! Broadcast grid derived type and solver geometry arrays to all MPI ranks
   !
-  call create_solver_geom_arrays_gmsh
-  !
-  ! Deallocate the allocatable module arrays cell_data and phys_grps
-  ! before we leave this subroutine.
-  !
- !if (allocated(cell_data)) then
- !  deallocate ( cell_data , stat=ierr , errmsg=error_message )
- !  call alloc_error(pname,"cell_data",2,__LINE__,__FILE__,ierr,error_message)
- !end if
-  if (allocated(phys_grps)) then
-    deallocate ( phys_grps , stat=ierr , errmsg=error_message )
-    call alloc_error(pname,"phys_grps",2,__LINE__,__FILE__,ierr,error_message)
+  if (ncpu > 1) then
+    call mpi_barrier(MPI_COMM_WORLD,mpierr)
+    call broadcast_grid_dt_gmsh()
+    call broadcast_solver_geom_arrays_gmsh()
+    call mpi_barrier(MPI_COMM_WORLD,mpierr)
   end if
   !
   call debug_timer(leaving_procedure,pname)
@@ -867,8 +933,8 @@ continue
   1 format (                                                    "$", &
             "******************** ERROR! *********************","$", &
             "  The version of the GMSH grid file is"           ,"$", &
-            "  not supported! Currently, only version"         ,"$", &
-            "  2.2 of the GMSH format is supported!"           ,"$", &
+            "  not supported! Currently, only versions"        ,"$", &
+            "  2.2 and 4.1 of the GMSH format are supported!"  ,"$", &
             "******************** ERROR! *********************","$")
   2 format (                                                    "$", &
             "******************** ERROR! *********************","$", &
@@ -965,6 +1031,10 @@ continue
   allocate ( grid%xyz(1:nr,1:npts) , source=temp_nodes(1:nr,1:npts) , &
              stat=ierr , errmsg=error_message )
   call alloc_error(pname,"grid%xyz",1,__LINE__,__FILE__,ierr,error_message)
+  !
+  ! Write the extents of the grid in each dimension to stdout (CGNS parity)
+  !
+  call log_gmsh_grid_extents()
   !
   ! Apply the grid scaling factor to the coordinates of the grid nodes
   !
@@ -1374,21 +1444,12 @@ continue
   ! ## 1 ##
   ! #######
   !
-  ! Count the number of interior physical groups
+  ! Count the number of interior physical groups (dim == nr),
+  ! boundary physical groups (dim == nr - 1), and lower-dim groups (dim < nr - 1)
   !
-  igrps = count(phys_grps(:)%phys_dim == nr)
-  !
-  ! Count the number of boundary physical groups
-  ! NOTE: Only count the 0-dimensional physical groups if the interior is 1D
-  !
-  if (nr > 1) then
-    bgrps = count( phys_grps(:)%phys_dim < nr .and. &
-                   phys_grps(:)%phys_dim > 0 )
-    b0grps = count(phys_grps(:)%phys_dim == 0)
-  else
-    bgrps = count(phys_grps(:)%phys_dim < nr)
-    b0grps = 0
-  end if
+  igrps  = count(phys_grps(:)%phys_dim == nr)
+  bgrps  = count(phys_grps(:)%phys_dim == nr - 1)
+  b0grps = count(phys_grps(:)%phys_dim <  nr - 1)
   !
   ! Allocate the arrays to identify the interior and boundary physical groups
   !
@@ -1399,23 +1460,15 @@ continue
   allocate ( b0_grps(1:b0grps) , source=0 , stat=ierr , errmsg=error_message )
   call alloc_error(pname,"b0_grps",1,__LINE__,__FILE__,ierr,error_message)
   !
-  ! Collect the interior physical groups
+  ! Collect the interior, boundary, and lower-dimensional physical groups
   !
   int_grps(1:igrps) = pack( intseq(1,size(phys_grps)) , &
                             phys_grps(:)%phys_dim == nr )
-  !
-  ! Collect the boundary physical groups
-  ! NOTE: Only collect the 0-dimensional physical groups if the interior is 1D
-  !
-  if (nr > 1) then
-    bnd_grps(1:bgrps) = pack( intseq(1,size(phys_grps)) , &
-                              phys_grps(:)%phys_dim < nr .and. &
-                              phys_grps(:)%phys_dim > 0 )
+  bnd_grps(1:bgrps) = pack( intseq(1,size(phys_grps)) , &
+                            phys_grps(:)%phys_dim == nr - 1 )
+  if (b0grps > 0) then
     b0_grps(1:b0grps) = pack( intseq(1,size(phys_grps)) , &
-                              phys_grps(:)%phys_dim == 0 )
-  else
-    bnd_grps(1:bgrps) = pack( intseq(1,size(phys_grps)) , &
-                              phys_grps(:)%phys_dim < nr )
+                              phys_grps(:)%phys_dim < nr - 1 )
   end if
   !
   ! Check that the total number of interior and boundary groups is correct
@@ -1429,21 +1482,17 @@ continue
   ! ## 2 ##
   ! #######
   !
-  ! Reorder grid%elem so that the interior cells are first followed by
-  ! the boundary faces
+  ! Reorder grid%elem so that the interior cells (dim == nr) are first
+  ! followed by the boundary faces (dim == nr - 1), dropping lower-dim elements
   !
-  ! First, count the number of 0-D elements in grid%elem
+  ! First, count the number of lower-dimensional (dim < nr - 1) elements
   !
   b0cells = 0
-  if (b0grps > 0) then
-    do j = 1,size(grid%elem)
-      if (allocated(grid%elem(j)%tags)) then
-        if (any(grid%elem(j)%tags(1) == phys_grps(b0_grps(:))%phys_id)) then
-          b0cells = b0cells + 1
-        end if
-      end if
-    end do
-  end if
+  do j = 1,size(grid%elem)
+    if (geom_dimen(grid%elem(j)%prop%geom) < nr - 1) then
+      b0cells = b0cells + 1
+    end if
+  end do
   !
   ! Allocate the temporary array to store the reordered grid%elem
   !
@@ -1453,10 +1502,11 @@ continue
   !
   n = 0
   !
-  ! Find all the interior cells and put them at the front of tmp_cell_data
+  ! Find all the interior cells (dim == nr) and put them at the front
   !
   do j = 1,size(grid%elem)
-    if (allocated(grid%elem(j)%tags)) then
+    if (allocated(grid%elem(j)%tags) .and. &
+        geom_dimen(grid%elem(j)%prop%geom) == nr) then
       if (any(grid%elem(j)%tags(1) == phys_grps(int_grps(:))%phys_id)) then
         n = n + 1
         tmp_cell_data(n) = grid%elem(j)
@@ -1464,10 +1514,11 @@ continue
     end if
   end do
   !
-  ! Now append all the boundary faces to the end of tmp_cell_data
+  ! Now append all the boundary faces (dim == nr - 1) to the end
   !
   do j = 1,size(grid%elem)
-    if (allocated(grid%elem(j)%tags)) then
+    if (allocated(grid%elem(j)%tags) .and. &
+        geom_dimen(grid%elem(j)%prop%geom) == nr - 1) then
       if (any(grid%elem(j)%tags(1) == phys_grps(bnd_grps(:))%phys_id)) then
         n = n + 1
         tmp_cell_data(n) = grid%elem(j)
@@ -1496,7 +1547,7 @@ continue
   ! ## 3 ##
   ! #######
   !
-  ! Remove any 0-D physical groups if the interior is not 1D
+  ! Remove any lower-dimensional (dim < nr - 1) physical groups
   !
   if (b0grps > 0) then
     !
@@ -1507,12 +1558,11 @@ continue
     call alloc_error(pname,"tmp_phys_grps",1,__LINE__,__FILE__,ierr, &
                      error_message)
     !
-    ! Save all the non-0-D physical groups to
-    ! the temporary physical group derived type
+    ! Save all the dim >= nr - 1 physical groups
     !
     n = 0
     do i = 1,size(phys_grps)
-      if (phys_grps(i)%phys_dim > 0) then
+      if (phys_grps(i)%phys_dim >= nr - 1) then
         n = n + 1
         tmp_phys_grps(n) = phys_grps(i)
       end if
@@ -1523,19 +1573,16 @@ continue
       call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
     end if
     !
-    ! Use move_alloc to rebuild phys_grps without any 0-D physical groups
+    ! Use move_alloc to rebuild phys_grps without lower-dimensional groups
     !
     call move_alloc( from=tmp_phys_grps , to=phys_grps )
     !
-    ! Finally, rebuild the int_grps and bnd_grps arrays since the
-    ! index of these groups within phys_grps may have now changed.
-    ! NOTE: The number of interior and boundary groups should not have changed
-    !       so we do not need to reallocate these arrays to a different size
+    ! Rebuild int_grps and bnd_grps indices after compaction
     !
     int_grps(1:igrps) = pack( intseq(1,size(phys_grps)) , &
                               phys_grps(:)%phys_dim == nr )
     bnd_grps(1:bgrps) = pack( intseq(1,size(phys_grps)) , &
-                              phys_grps(:)%phys_dim < nr )
+                              phys_grps(:)%phys_dim == nr - 1 )
     !
   end if
   !
@@ -1544,22 +1591,24 @@ continue
   ! #######
   !
   ! Loop through the physical groups and collect
-  ! the elements for each physical group
+  ! the elements matching BOTH (phys_dim, phys_id)
   !
   do i = 1,size(phys_grps)
     !
     pid = phys_grps(i)%phys_id
     pdm = phys_grps(i)%phys_dim
     !
-    ! Count the number of elements that match this physical groups id number
+    ! Count the number of elements that match (pdm, pid)
     !
     inum = 0
     do j = 1,size(grid%elem)
       if (allocated(grid%elem(j)%tags)) then
-        inum = inum + merge( 1 , 0 , grid%elem(j)%tags(1) == pid )
+        if (grid%elem(j)%tags(1) == pid .and. &
+            geom_dimen(grid%elem(j)%prop%geom) == pdm) then
+          inum = inum + 1
+        end if
       end if
     end do
-   !inum = count( grid%elem(:)%tags(1) == pid )
     !
     ! Allocate the cells array for this physical group
     !
@@ -1573,14 +1622,13 @@ continue
     inum = 0
     do j = 1,size(grid%elem)
       if (allocated(grid%elem(j)%tags)) then
-        if (grid%elem(j)%tags(1) == pid) then
+        if (grid%elem(j)%tags(1) == pid .and. &
+            geom_dimen(grid%elem(j)%prop%geom) == pdm) then
           inum = inum + 1
           phys_grps(i)%cells(inum) = j
         end if
       end if
     end do
-   !phys_grps(i)%cells(1:inum) = pack( intseq(1,size(grid%elem)) , &
-   !                                   grid%elem(:)%tags(1) == pid )
     !
   end do
   !
@@ -1826,7 +1874,7 @@ continue
   !
   ! Allocate the point counting array, lpoin, and the host_cell array
   !
-  allocate ( lpoin(1:npts) , source=0 , stat=ierr , errmsg=error_message )
+  allocate ( lpoin(1:nnode) , source=0 , stat=ierr , errmsg=error_message )
   call alloc_error(pname,"lpoin",1,__LINE__,__FILE__,ierr,error_message)
   !
   allocate ( bc_names(1:size(bnd_grps)) , stat=ierr , errmsg=error_message )
@@ -1839,6 +1887,35 @@ continue
     np = bnd_grps(i)
     !
     bc_names(i) = trim(adjustl(phys_grps(np)%phys_nam))
+    if (len_trim(adjustl(phys_grps(np)%phys_nam)) > len(bc_names)) then
+      if (mypnum == glb_root) then
+        write (iout,'(a,a,a,a,a)') &
+          " WARNING: GMSH boundary physical name '", &
+          trim(adjustl(phys_grps(np)%phys_nam)), &
+          "' exceeds 32 chars and was truncated to '", &
+          trim(adjustl(bc_names(i))), "'."
+      end if
+    end if
+    do j = 1,i-1
+      if (trim(adjustl(bc_names(j))) == trim(adjustl(bc_names(i)))) then
+        if (gmsh_is_v41 .or. &
+            len_trim(adjustl(phys_grps(np)%phys_nam)) > len(bc_names) .or. &
+            len_trim(adjustl(phys_grps(bnd_grps(j))%phys_nam)) > len(bc_names)) then
+          write (error_message,'(a,a,a,i0,a,i0,a)') &
+            "ERROR: Duplicate GMSH boundary name '", trim(adjustl(bc_names(i))), &
+            "' detected across boundary groups ", j, " and ", i, &
+            " (check for duplicate physical names or 32-char prefix truncation)."
+          call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+        else if (mypnum == glb_root) then
+          write (iout,'(a,a,a,i0,a,i0,a)') &
+            " WARNING: Duplicate legacy MSH 2.2 boundary name '", &
+            trim(adjustl(bc_names(i))), "' across groups ", j, " and ", i, "."
+        end if
+      end if
+    end do
+    if (mypnum == glb_root) then
+      write (iout,'(4x,"bc_names(",i3,") = ",a)') i,trim(adjustl(bc_names(i)))
+    end if
     !
     face_loop: do j = 1,size(phys_grps(np)%cells)
       !
@@ -1862,11 +1939,20 @@ continue
           cycle face_loop
         end if
       end do
-      write (iout,1092) j,n
+      lpoin(face_nodes(1:nfp)) = 0
+      error_found = true
+      if (mypnum == glb_root) then
+        write (iout,1092) j,n
+      end if
       !
     end do face_loop
     !
   end do
+  !
+  if (error_found) then
+    write (error_message,4)
+    call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+  end if
   !
   ! Deallocate lpoin, cells_with_node, and cells_with_node_ptr
   ! since we no longer need them
@@ -1922,6 +2008,7 @@ continue
       bface( 2,nf) = host_cell                      ! host cell of boundary face
       bface( 3,nf) = grid%elem(host_cell)%prop%geom ! host cell geometry
       bface( 5,nf) = i                       ! group for boundary face
+      bface( 6,nf) = 0                       ! index for bc_in array
       bface(10,nf) = ncell + nf              ! ghost cell of boundary face
       !
       host_cell = bface(2,nf) ! host cell of boundary face
@@ -2034,6 +2121,9 @@ continue
     !
   end do boundary_phys_grps
   !
+  ! Periodic boundary conditions are configured via BC_Input and matched
+  ! downstream in periodic_mod::match_periodic_faces (same workflow as CGNS).
+  !
   ! Deallocate bnd_grps since we dont need it anymore
   !
   deallocate ( bnd_grps , stat=ierr , errmsg=error_message )
@@ -2044,22 +2134,6 @@ continue
   ! ########
   !
   ! Finish any remaining tasks for the grid geometry
-  !
-  ! ###############################################################
-  ! ###############################################################
-  ! ####################   !!! WARNING !!!   ######################
-  ! ###############################################################
-  ! ###############################################################
-  ! ###                                                         ###
-  ! ###  PERIODIC BOUNDARY CONDITIONS ARE NOT CURRENTLY SET UP  ###
-  ! ###  WHEN USING GMSH GRID FILES! GAMBIT NEUTRAL GRID FILES  ###
-  ! ###    ARE REQUIRED TO USE PERIODIC BOUNDARY CONDITIONS!    ###
-  ! ###                                                         ###
-  ! ###############################################################
-  ! ###############################################################
-  ! ####################   !!! WARNING !!!   ######################
-  ! ###############################################################
-  ! ###############################################################
   !
   ! If an error was found, kill the program
   !
@@ -3398,6 +3472,7 @@ continue
       return_value%order = 5
       return_value%geom = Geom_Pyra
       return_value%elem_type = elem_type
+      return_value%warning = true
     case (121)
      !return_value = prop_t(npts=140, &
      !                      order=6, &
@@ -3407,6 +3482,7 @@ continue
       return_value%order = 6
       return_value%geom = Geom_Pyra
       return_value%elem_type = elem_type
+      return_value%warning = true
     case (122)
      !return_value = prop_t(npts=204, &
      !                      order=7, &
@@ -3416,6 +3492,7 @@ continue
       return_value%order = 7
       return_value%geom = Geom_Pyra
       return_value%elem_type = elem_type
+      return_value%warning = true
     case (123)
      !return_value = prop_t(npts=285, &
      !                      order=8, &
@@ -3425,6 +3502,7 @@ continue
       return_value%order = 8
       return_value%geom = Geom_Pyra
       return_value%elem_type = elem_type
+      return_value%warning = true
     case (124)
      !return_value = prop_t(npts=385, &
      !                      order=9, &
@@ -3434,6 +3512,7 @@ continue
       return_value%order = 9
       return_value%geom = Geom_Pyra
       return_value%elem_type = elem_type
+      return_value%warning = true
     case (137)
      !return_value = prop_t(npts=16, &
      !                      order=3, &
@@ -3545,6 +3624,10 @@ pure function reorder_gmsh_edge_pts(pts) result(return_value)
 continue
   !
   n = size(pts)
+  if (n < 2) then
+    return_value = pts
+    return
+  end if
   !
   return_value(1) = pts(1)
   return_value(n) = pts(2)
@@ -3781,110 +3864,137 @@ pure function reorder_gmsh_tetr_pts(pts) result(return_value)
   !
   !.. Local Parameters ..
   integer, parameter :: p1 = 4
-  integer, parameter :: tetr1(1:p1) = [1,4,2,3]
+  integer, parameter :: tetr1(1:p1) = [1,2,3,4]
   !
   integer, parameter :: p2 = 10
-  integer, parameter :: tetr2(1:p2) = [1,8,4,5,10,2,7,9,6,3]
+  integer, parameter :: tetr2(1:p2) = [ 1, 5, 2, 7, 6, 3, 8,10, 9, 4]
   !
   integer, parameter :: p3 = 20
-  integer, parameter :: tetr3(1:p3) = [ 1,12,11, 4, 5,18,15, 6,16, 2, &
-                                       10,19,13,17,20, 7, 9,14, 8, 3]
+  integer, parameter :: tetr3(1:p3) = [ 1, 5, 6, 2,10,17, 7, 9, 8, 3,12,18, &
+                                       16,19,20,14,11,15,13, 4]
   !
   integer, parameter :: p4 = 35
-  integer, parameter :: tetr4(1:p4) = [ 1,16,15,14, 4, 5,26, &
-                                       28,20, 6,27,21, 7,22, &
-                                        2,13,29,30,17,23,35, &
-                                       32,25,33, 8,12,31,18, &
-                                       24,34, 9,11,19,10, 3]
+  integer, parameter :: tetr4(1:p4) = [ 1, 5, 6, 7, 2,13,23,25, 8,12,24, 9, &
+                                       11,10, 3,16,26,27,22,29,35,33,31,34, &
+                                       19,15,28,21,30,32,18,14,20,17, 4]
   !
   integer, parameter :: p5 = 56
-  integer, parameter :: tetr5(1:p5) = &
-    [ 1,20,19,18,17, 4, 5,35,40,37,25, 6,38,39, &
-     26, 7,36,27, 8,28, 2,16,41,44,42,21,29,53, &
-     56,47,34,54,50,31,48, 9,15,46,45,22,32,55, &
-     52,33,51,10,14,43,23,30,49,11,13,24,12, 3]
+  integer, parameter :: tetr5(1:p5) = [ 1, 5, 6, 7, 8, 2,16,29,34,31, 9,15, &
+                                       32,33,10,14,30,11,13,12, 3,20,35,38, &
+                                       36,28,41,53,54,48,46,55,51,43,49,24, &
+                                       19,40,39,27,44,56,50,45,52,23,18,37, &
+                                       26,42,47,22,17,25,21, 4]
   !
   integer, parameter :: p6 = 84
-  integer, parameter :: tetr6(1:p6) = &
-    [ 1,24,23,22,21,20, 4, 5,45,53,52,47,30, 6,48,54,51,31, 7,49,50, &
-     32, 8,46,33, 9,34, 2,19,55,58,59,56,25,35,75,82,78,65,43,79,84, &
-     68,42,76,69,37,66,10,18,63,64,60,26,38,81,83,73,44,80,74,41,70, &
-     11,17,62,61,27,39,77,72,40,71,12,16,57,28,36,67,13,15,29,14, 3]
+  integer, parameter :: tetr6(1:p6) = [ 1, 5, 6, 7, 8, 9, 2,19,35,43,42,37, &
+                                       10,18,38,44,41,11,17,39,40,12,16,36, &
+                                       13,15,14, 3,24,45,48,49,46,34,55,75, &
+                                       79,76,66,63,81,80,70,62,77,71,57,67, &
+                                       29,23,53,54,50,33,58,82,84,69,64,83, &
+                                       74,61,72,28,22,52,51,32,59,78,68,60, &
+                                       73,27,21,47,31,56,65,26,20,30,25, 4]
   !
   integer, parameter :: p7 = 120
-  integer, parameter :: tetr7(1:p7) = &
-    [  1, 28, 27, 26, 25, 24, 23,  4,  5, 56, 67, 66, 65, 58, 35, &
-       6, 59, 68, 70, 64, 36,  7, 60, 69, 63, 37,  8, 61, 62, 38, &
-       9, 57, 39, 10, 40,  2, 22, 71, 74, 75, 76, 72, 29, 41,101, &
-     112,111,104, 86, 52,105,118,115, 89, 51,106,116, 90, 50,102, &
-      91, 43, 87, 11, 21, 82, 83, 84, 77, 30, 44,110,119,113, 97, &
-      53,117,120, 98, 55,107, 99, 49, 92, 12, 20, 81, 85, 78, 31, &
-      45,109,114, 96, 54,108,100, 48, 93, 13, 19, 80, 79, 32, 46, &
-     103, 95, 47, 94, 14, 18, 73, 33, 42, 88, 15, 17, 34, 16,  3]
+  integer, parameter :: tetr7(1:p7) = [  1,  5,  6,  7,  8,  9, 10,  2, 22, &
+                                        41, 52, 51, 50, 43, 11, 21, 44, 53, &
+                                        55, 49, 12, 20, 45, 54, 48, 13, 19, &
+                                        46, 47, 14, 18, 42, 15, 17, 16,  3, &
+                                        28, 56, 59, 60, 61, 57, 40, 71,101, &
+                                       105,106,102, 87, 82,110,117,107, 92, &
+                                        81,109,108, 93, 80,103, 94, 73, 88, &
+                                        34, 27, 67, 68, 69, 62, 39, 74,112, &
+                                       118,116, 91, 83,119,120, 99, 85,114, &
+                                       100, 79, 95, 33, 26, 66, 70, 63, 38, &
+                                        75,111,115, 90, 84,113, 98, 78, 96, &
+                                        32, 25, 65, 64, 37, 76,104, 89, 77, &
+                                        97, 31, 24, 58, 36, 72, 86, 30, 23, &
+                                        35, 29,  4]
   !
   integer, parameter :: p8 = 165
-  integer, parameter :: tetr8(1:p8) = &
-    [  1, 32, 31, 30, 29, 28, 27, 26,  4,  5, 68, 82, 81, 80, 79, &
-      70, 40,  6, 71, 83, 88, 85, 78, 41,  7, 72, 86, 87, 77, 42, &
-       8, 73, 84, 76, 43,  9, 74, 75, 44, 10, 69, 45, 11, 46,  2, &
-      25, 89, 92, 93, 94, 95, 90, 33, 47,131,146,145,144,134,110, &
-      61,135,156,158,150,113, 60,136,157,151,114, 59,137,152,115, &
-      58,132,116, 49,111, 12, 24,103,104,107,105, 96, 34, 50,143, &
-     159,160,147,124, 62,153,165,162,125, 67,155,163,128, 64,138, &
-     126, 57,117, 13, 23,102,109,108, 97, 35, 51,142,161,148,123, &
-      65,154,164,130, 66,139,129, 56,118, 14, 22,101,106, 98, 36, &
-      52,141,149,122, 63,140,127, 55,119, 15, 21,100, 99, 37, 53, &
-     133,121, 54,120, 16, 20, 91, 38, 48,112, 17, 19, 39, 18,  3]
+  integer, parameter :: tetr8(1:p8) = [  1,  5,  6,  7,  8,  9, 10, 11,  2, &
+                                        25, 47, 61, 60, 59, 58, 49, 12, 24, &
+                                        50, 62, 67, 64, 57, 13, 23, 51, 65, &
+                                        66, 56, 14, 22, 52, 63, 55, 15, 21, &
+                                        53, 54, 16, 20, 48, 17, 19, 18,  3, &
+                                        32, 68, 71, 72, 73, 74, 69, 46, 89, &
+                                       131,135,136,137,132,111,103,143,153, &
+                                       155,138,117,102,142,154,139,118,101, &
+                                       141,140,119,100,133,120, 91,112, 39, &
+                                        31, 82, 83, 86, 84, 75, 45, 92,146, &
+                                       156,157,152,116,104,159,165,163,126, &
+                                       109,161,164,129,106,149,127, 99,121, &
+                                        38, 30, 81, 88, 87, 76, 44, 93,145, &
+                                       158,151,115,107,160,162,128,108,148, &
+                                       130, 98,122, 37, 29, 80, 85, 77, 43, &
+                                        94,144,150,114,105,147,125, 97,123, &
+                                        36, 28, 79, 78, 42, 95,134,113, 96, &
+                                       124, 35, 27, 70, 41, 90,110, 34, 26, &
+                                        40, 33,  4]
   !
   integer, parameter :: p9 = 220
-  integer, parameter :: tetr9(1:p9) = &
-    [  1, 36, 35, 34, 33, 32, 31, 30, 29,  4, &
-       5, 81, 98, 97, 96, 95, 94, 83, 45,  6, &
-      84, 99,107,106,101, 93, 46,  7, 85,102, &
-     108,105, 92, 47,  8, 86,103,104, 91, 48, &
-       9, 87,100, 90, 49, 10, 88, 89, 50, 11, &
-      82, 51, 12, 52,  2, 28,109,112,113,114, &
-     115,116,110, 37, 53,165,184,183,182,181, &
-     168,137, 70,169,199,204,201,189,140, 69, &
-     170,202,203,190,141, 68,171,200,191,142, &
-      67,172,192,143, 66,166,144, 55,138, 13, &
-      27,126,127,130,131,128,117, 38, 56,180, &
-     205,208,206,185,154, 71,193,217,220,211, &
-     155, 79,198,218,214,158, 78,195,212,159, &
-      73,173,156, 65,145, 14, 26,125,135,136, &
-     132,118, 39, 57,179,210,209,186,153, 74, &
-     196,219,216,163, 80,197,215,164, 77,174, &
-     160, 64,146, 15, 25,124,134,133,119, 40, &
-      58,178,207,187,152, 75,194,213,162, 76, &
-     175,161, 63,147, 16, 24,123,129,120, 41, &
-      59,177,188,151, 72,176,157, 62,148, 17, &
-      23,122,121, 42, 60,167,150, 61,149, 18, &
-      22,111, 43, 54,139, 19, 21, 44, 20,  3]
+  integer, parameter :: tetr9(1:p9) = [  1,  5,  6,  7,  8,  9, 10, 11, 12, &
+                                         2, 28, 53, 70, 69, 68, 67, 66, 55, &
+                                        13, 27, 56, 71, 79, 78, 73, 65, 14, &
+                                        26, 57, 74, 80, 77, 64, 15, 25, 58, &
+                                        75, 76, 63, 16, 24, 59, 72, 62, 17, &
+                                        23, 60, 61, 18, 22, 54, 19, 21, 20, &
+                                         3, 36, 81, 84, 85, 86, 87, 88, 82, &
+                                        52,109,165,169,170,171,172,166,138, &
+                                       126,180,193,198,195,173,145,125,179, &
+                                       196,197,174,146,124,178,194,175,147, &
+                                       123,177,176,148,122,167,149,111,139, &
+                                        44, 35, 98, 99,102,103,100, 89, 51, &
+                                       112,184,199,202,200,192,144,127,205, &
+                                       217,218,212,156,135,210,219,215,160, &
+                                       134,207,213,161,129,188,157,121,150, &
+                                        43, 34, 97,107,108,104, 90, 50,113, &
+                                       183,204,203,191,143,130,208,220,214, &
+                                       159,136,209,216,164,133,187,162,120, &
+                                       151, 42, 33, 96,106,105, 91, 49,114, &
+                                       182,201,190,142,131,206,211,158,132, &
+                                       186,163,119,152, 41, 32, 95,101, 92, &
+                                        48,115,181,189,141,128,185,155,118, &
+                                       153, 40, 31, 94, 93, 47,116,168,140, &
+                                       117,154, 39, 30, 83, 46,110,137, 38, &
+                                        29, 45, 37,  4]
   !
   integer, parameter :: p10 = 286
-  integer, parameter :: tetr10(1:p10) = &
-    [  1, 40, 39, 38, 37, 36, 35, 34, 33, 32,  4,  5, 95, &
-     115,114,113,112,111,110, 97, 50,  6, 98,116,127,126, &
-     125,118,109, 51,  7, 99,119,128,130,124,108, 52,  8, &
-     100,120,129,123,107, 53,  9,101,121,122,106, 54, 10, &
-     102,117,105, 55, 11,103,104, 56, 12, 96, 57, 13, 58, &
-       2, 31,131,134,135,136,137,138,139,132, 41, 59,203, &
-     226,225,224,223,222,206,167, 79,207,247,255,254,249, &
-     232,170, 78,208,250,256,253,233,171, 77,209,251,252, &
-     234,172, 76,210,248,235,173, 75,211,236,174, 74,204, &
-     175, 61,168, 14, 30,151,152,155,156,157,153,140, 42, &
-      62,221,257,260,261,258,227,187, 80,237,277,284,280, &
-     267,188, 91,245,281,286,270,191, 90,244,278,271,192, &
-      89,239,268,193, 82,212,189, 73,176, 15, 29,150,163, &
-     164,165,158,141, 43, 63,220,265,266,262,228,186, 83, &
-     240,283,285,275,199, 92,246,282,276,200, 94,243,272, &
-     201, 88,213,194, 72,177, 16, 28,149,162,166,159,142, &
-      44, 64,219,264,263,229,185, 84,241,279,274,198, 93, &
-     242,273,202, 87,214,195, 71,178, 17, 27,148,161,160, &
-     143, 45, 65,218,259,230,184, 85,238,269,197, 86,215, &
-     196, 70,179, 18, 26,147,154,144, 46, 66,217,231,183, &
-      81,216,190, 69,180, 19, 25,146,145, 47, 67,205,182, &
-      68,181, 20, 24,133, 48, 60,169, 21, 23, 49, 22,  3]
+  integer, parameter :: tetr10(1:p10) = [  1,  5,  6,  7,  8,  9, 10, 11, &
+                                          12, 13,  2, 31, 59, 79, 78, 77, &
+                                          76, 75, 74, 61, 14, 30, 62, 80, &
+                                          91, 90, 89, 82, 73, 15, 29, 63, &
+                                          83, 92, 94, 88, 72, 16, 28, 64, &
+                                          84, 93, 87, 71, 17, 27, 65, 85, &
+                                          86, 70, 18, 26, 66, 81, 69, 19, &
+                                          25, 67, 68, 20, 24, 60, 21, 23, &
+                                          22,  3, 40, 95, 98, 99,100,101, &
+                                         102,103, 96, 58,131,203,207,208, &
+                                         209,210,211,204,168,151,221,237, &
+                                         245,244,239,212,176,150,220,240, &
+                                         246,243,213,177,149,219,241,242, &
+                                         214,178,148,218,238,215,179,147, &
+                                         217,216,180,146,205,181,133,169, &
+                                          49, 39,115,116,119,120,121,117, &
+                                         104, 57,134,226,247,250,251,248, &
+                                         236,175,152,257,277,281,278,268, &
+                                         189,163,265,283,282,272,194,162, &
+                                         264,279,273,195,161,259,269,196, &
+                                         154,231,190,145,182, 48, 38,114, &
+                                         127,128,129,122,105, 56,135,225, &
+                                         255,256,252,235,174,155,260,284, &
+                                         286,271,193,164,266,285,276,201, &
+                                         166,263,274,202,160,230,197,144, &
+                                         183, 47, 37,113,126,130,123,106, &
+                                          55,136,224,254,253,234,173,156, &
+                                         261,280,270,192,165,262,275,200, &
+                                         159,229,198,143,184, 46, 36,112, &
+                                         125,124,107, 54,137,223,249,233, &
+                                         172,157,258,267,191,158,228,199, &
+                                         142,185, 45, 35,111,118,108, 53, &
+                                         138,222,232,171,153,227,188,141, &
+                                         186, 44, 34,110,109, 52,139,206, &
+                                         170,140,187, 43, 33, 97, 51,132, &
+                                         167, 42, 32, 50, 41,  4]
   !
 continue
   !
@@ -4324,54 +4434,55 @@ pure function reorder_gmsh_edge_defined_tetr_pts(pts) result(return_value)
   !
   !.. Local Parameters ..
   integer, parameter :: p1 = 4
-  integer, parameter :: tetr1(1:p1) = [1,4,2,3]
+  integer, parameter :: tetr1(1:p1) = [1,2,3,4]
   !
   integer, parameter :: p2 = 10
-  integer, parameter :: tetr2(1:p2) = [1,8,4,5,10,2,7,9,6,3]
+  integer, parameter :: tetr2(1:p2) = [ 1, 5, 2, 7, 6, 3, 8,10, 9, 4]
   !
   integer, parameter :: p3 = 16
-  integer, parameter :: tetr3(1:p3) = [ 1,12,11, 4, 5,15, 6,16, &
-                                        2,10,13, 7, 9,14, 8, 3]
+  integer, parameter :: tetr3(1:p3) = [ 1, 5, 6, 2,10, 7, 9, 8, 3,12,16,14, &
+                                       11,15,13, 4]
   !
   integer, parameter :: p4 = 22
-  integer, parameter :: tetr4(1:p4) = [ 1,16,15,14, 4, 5,20, 6,21, 7,22, &
-                                        2,13,17, 8,12,18, 9,11,19,10, 3]
+  integer, parameter :: tetr4(1:p4) = [ 1, 5, 6, 7, 2,13, 8,12, 9,11,10, 3, &
+                                       16,22,19,15,21,18,14,20,17, 4]
   !
   integer, parameter :: p5 = 28
-  integer, parameter :: tetr5(1:p5) = [ 1,20,19,18,17, 4, 5, &
-                                       25, 6,26, 7,27, 8,28, &
-                                        2,16,21, 9,15,22,10, &
-                                       14,23,11,13,24,12, 3]
+  integer, parameter :: tetr5(1:p5) = [ 1, 5, 6, 7, 8, 2,16, 9,15,10,14,11, &
+                                       13,12, 3,20,28,24,19,27,23,18,26,22, &
+                                       17,25,21, 4]
   !
   integer, parameter :: p6 = 34
-  integer, parameter :: tetr6(1:p6) = [ 1,24,23,22,21,20, 4, 5,30, 6,31, 7, &
-                                       32, 8,33, 9,34, 2,19,25,10,18,26,11, &
-                                       17,27,12,16,28,13,15,29,14, 3]
+  integer, parameter :: tetr6(1:p6) = [ 1, 5, 6, 7, 8, 9, 2,19,10,18,11,17, &
+                                       12,16,13,15,14, 3,24,34,29,23,33,28, &
+                                       22,32,27,21,31,26,20,30,25, 4]
   !
   integer, parameter :: p7 = 40
-  integer, parameter :: tetr7(1:p7) = [ 1,28,27,26,25,24,23, 4, 5,35, &
-                                        6,36, 7,37, 8,38, 9,39,10,40, &
-                                        2,22,29,11,21,30,12,20,31,13, &
-                                       19,32,14,18,33,15,17,34,16, 3]
+  integer, parameter :: tetr7(1:p7) = [ 1, 5, 6, 7, 8, 9,10, 2,22,11,21,12, &
+                                       20,13,19,14,18,15,17,16, 3,28,40,34, &
+                                       27,39,33,26,38,32,25,37,31,24,36,30, &
+                                       23,35,29, 4]
   !
   integer, parameter :: p8 = 46
-  integer, parameter :: tetr8(1:p8) = [ 1,32,31,30,29,28,27,26, 4, 5,40, 6,41, &
-                                        7,42, 8,43, 9,44,10,45,11,46, 2,25,33, &
-                                       12,24,34,13,23,35,14,22,36,15,21,37,16, &
-                                       20,38,17,19,39,18, 3]
+  integer, parameter :: tetr8(1:p8) = [ 1, 5, 6, 7, 8, 9,10,11, 2,25,12,24, &
+                                       13,23,14,22,15,21,16,20,17,19,18, 3, &
+                                       32,46,39,31,45,38,30,44,37,29,43,36, &
+                                       28,42,35,27,41,34,26,40,33, 4]
   !
   integer, parameter :: p9 = 52
-  integer, parameter :: tetr9(1:p9) = [ 1,36,35,34,33,32,31,30,29, 4, 5,45, 6, &
-                                       46, 7,47, 8,48, 9,49,10,50,11,51,12,52, &
-                                        2,28,37,13,27,38,14,26,39,15,25,40,16, &
-                                       24,41,17,23,42,18,22,43,19,21,44,20, 3]
+  integer, parameter :: tetr9(1:p9) = [ 1, 5, 6, 7, 8, 9,10,11,12, 2,28,13, &
+                                       27,14,26,15,25,16,24,17,23,18,22,19, &
+                                       21,20, 3,36,52,44,35,51,43,34,50,42, &
+                                       33,49,41,32,48,40,31,47,39,30,46,38, &
+                                       29,45,37, 4]
   !
   integer, parameter :: p10 = 58
-  integer, parameter :: tetr10(1:p10) = [ 1,40,39,38,37,36,35,34,33,32, 4, 5, &
-                                         50, 6,51, 7,52, 8,53, 9,54,10,55,11, &
-                                         56,12,57,13,58, 2,31,41,14,30,42,15, &
-                                         29,43,16,28,44,17,27,45,18,26,46,19, &
-                                         25,47,20,24,48,21,23,49,22, 3]
+  integer, parameter :: tetr10(1:p10) = [ 1, 5, 6, 7, 8, 9,10,11,12,13, 2, &
+                                         31,14,30,15,29,16,28,17,27,18,26, &
+                                         19,25,20,24,21,23,22, 3,40,58,49, &
+                                         39,57,48,38,56,47,37,55,46,36,54, &
+                                         45,35,53,44,34,52,43,33,51,42,32, &
+                                         50,41, 4]
   !
 continue
   !
@@ -4723,6 +4834,2096 @@ continue
   !
 #endif
 end subroutine gmsh_memory_usage
+!
+!###############################################################################
+!
+subroutine log_gmsh_grid_extents()
+  !
+  ! Write the extents of grid%xyz in each dimension to stdout (CGNS parity)
+  !
+  !.. Local Scalars ..
+  integer :: xmin_idx,xmax_idx,ymin_idx,ymax_idx,zmin_idx,zmax_idx
+  !
+continue
+  !
+  if (.not. allocated(grid)) return
+  if (.not. allocated(grid%xyz)) return
+  if (size(grid%xyz,dim=2) <= 0) return
+  if (mypnum /= glb_root) return
+  !
+  xmin_idx = minloc(grid%xyz(1,:),dim=1)
+  xmax_idx = maxloc(grid%xyz(1,:),dim=1)
+  !
+  if (size(grid%xyz,dim=1) >= 2) then
+    ymin_idx = minloc(grid%xyz(2,:),dim=1)
+    ymax_idx = maxloc(grid%xyz(2,:),dim=1)
+  end if
+  !
+  if (size(grid%xyz,dim=1) >= 3) then
+    zmin_idx = minloc(grid%xyz(3,:),dim=1)
+    zmax_idx = maxloc(grid%xyz(3,:),dim=1)
+  end if
+  !
+  write (iout,4001) size(grid%xyz,dim=1), &
+                    grid%xyz(1,xmin_idx),grid%xyz(1,xmax_idx)
+  !
+  if (size(grid%xyz,dim=1) >= 2) then
+    write (iout,4002) "y","y",grid%xyz(2,ymin_idx),grid%xyz(2,ymax_idx)
+  end if
+  !
+  if (size(grid%xyz,dim=1) >= 3) then
+    write (iout,4002) "z","z",grid%xyz(3,zmin_idx),grid%xyz(3,zmax_idx)
+  end if
+  write (iout,*)
+  flush (iout)
+  !
+  4001 format (/,6x,i1,"D Grid with extents:",/, &
+                 2x,"grid%xyz  [min-x,max-x] = [",es14.6,",",es14.6,"]")
+  4002 format (t13,"[min-",a1,",max-",a1,"] = [",es14.6,",",es14.6,"]")
+  !
+end subroutine log_gmsh_grid_extents
+!
+!###############################################################################
+!
+subroutine cleanup_gmsh_temp_arrays(caller)
+  !
+  ! Deallocate temporary module arrays allocated during GMSH file reading
+  !
+  !.. Formal Arguments ..
+  character(len=*), intent(in) :: caller
+  !
+  !.. Local Scalars ..
+  integer :: d,ierr
+  !
+continue
+  !
+  if (allocated(phys_grps)) then
+    deallocate ( phys_grps , stat=ierr , errmsg=error_message )
+    call alloc_error(caller,"phys_grps",2,__LINE__,__FILE__,ierr,error_message)
+  end if
+  !
+  do d = 1,3
+    entity_maps(d)%count = 0
+    if (allocated(entity_maps(d)%entity_tags)) then
+      deallocate ( entity_maps(d)%entity_tags , stat=ierr , errmsg=error_message )
+      call alloc_error(caller,"entity_maps%entity_tags",2,__LINE__,__FILE__,ierr,error_message)
+    end if
+    if (allocated(entity_maps(d)%phys_tags)) then
+      deallocate ( entity_maps(d)%phys_tags , stat=ierr , errmsg=error_message )
+      call alloc_error(caller,"entity_maps%phys_tags",2,__LINE__,__FILE__,ierr,error_message)
+    end if
+    if (allocated(entity_maps(d)%nphys)) then
+      deallocate ( entity_maps(d)%nphys , stat=ierr , errmsg=error_message )
+      call alloc_error(caller,"entity_maps%nphys",2,__LINE__,__FILE__,ierr,error_message)
+    end if
+  end do
+  !
+  node_tag_map%mode = 0
+  node_tag_map%count = 0
+  node_tag_map%min_tag = 0_int64
+  node_tag_map%max_tag = 0_int64
+  if (allocated(node_tag_map%direct)) then
+    deallocate ( node_tag_map%direct , stat=ierr , errmsg=error_message )
+    call alloc_error(caller,"node_tag_map%direct",2,__LINE__,__FILE__,ierr,error_message)
+  end if
+  if (allocated(node_tag_map%keys)) then
+    deallocate ( node_tag_map%keys , stat=ierr , errmsg=error_message )
+    call alloc_error(caller,"node_tag_map%keys",2,__LINE__,__FILE__,ierr,error_message)
+  end if
+  if (allocated(node_tag_map%vals)) then
+    deallocate ( node_tag_map%vals , stat=ierr , errmsg=error_message )
+    call alloc_error(caller,"node_tag_map%vals",2,__LINE__,__FILE__,ierr,error_message)
+  end if
+  !
+  call sbuf_invalidate(gmsh_sbuf)
+  gmsh_sbuf%file_size = -1_int64
+  !
+end subroutine cleanup_gmsh_temp_arrays
+!
+!###############################################################################
+!
+pure function swap_int32(val) result(res)
+  integer(int32), intent(in) :: val
+  integer(int32) :: res
+  integer(int32), parameter :: m1 = int(Z'000000FF', int32)
+  integer(int32), parameter :: m2 = int(Z'0000FF00', int32)
+  res = ior( ior( ishft(iand(val, m1), 24), &
+                  ishft(iand(val, m2),  8) ), &
+             ior( ishft(iand(val, ishft(m2, 8)), -8), &
+                  ishft(val, -24) ) )
+  res = iand(res, not(0_int32))
+end function swap_int32
+!
+!###############################################################################
+!
+pure function swap_int64(val) result(res)
+  integer(int64), intent(in) :: val
+  integer(int64) :: res
+  integer :: k
+  integer(int64) :: b
+  res = 0_int64
+  do k = 0,7
+    b = iand(ishft(val, -8*k), 255_int64)
+    res = ior(res, ishft(b, 8*(7-k)))
+  end do
+end function swap_int64
+!
+!###############################################################################
+!
+pure function swap_real64(val) result(res)
+  real(real64), intent(in) :: val
+  real(real64) :: res
+  integer(int64) :: tmp
+  tmp = transfer(val, 0_int64)
+  tmp = swap_int64(tmp)
+  res = transfer(tmp, 0.0_real64)
+end function swap_real64
+!
+!###############################################################################
+!
+subroutine sbuf_invalidate(sb)
+  type(stream_buf_t), intent(inout) :: sb
+  sb%buf_len = 0
+  sb%buf_idx = 1
+  sb%buf_start_pos = 1_int64
+end subroutine sbuf_invalidate
+!
+!###############################################################################
+!
+function sbuf_pos(sb, iunit) result(pos_out)
+  type(stream_buf_t), intent(in) :: sb
+  integer,            intent(in) :: iunit
+  integer(int64) :: pos_out
+  if (sb%buf_idx <= sb%buf_len) then
+    pos_out = sb%buf_start_pos + int(sb%buf_idx - 1, int64)
+  else
+    inquire (iunit, pos=pos_out)
+  end if
+end function sbuf_pos
+!
+!###############################################################################
+!
+subroutine stream_seek_pos(iunit, target_pos, ierr)
+  !
+  ! Reposition an access='stream' unit to exact 1-based byte offset target_pos
+  !
+  integer,        intent(in)  :: iunit
+  integer(int64), intent(in)  :: target_pos
+  integer,        intent(out) :: ierr
+  character(len=1) :: c1
+  !
+  if (target_pos <= 1_int64) then
+    rewind (iunit, iostat=ierr)
+  else
+    read (iunit, pos=target_pos-1_int64, iostat=ierr) c1
+  end if
+end subroutine stream_seek_pos
+!
+!###############################################################################
+!
+subroutine sbuf_sync_unit(sb, iunit, ierr)
+  !
+  ! Sync underlying Fortran stream unit to the exact buffered logical position
+  ! and invalidate the text buffer before performing raw binary reads.
+  !
+  type(stream_buf_t), intent(inout) :: sb
+  integer,            intent(in)    :: iunit
+  integer,            intent(out)   :: ierr
+  integer(int64) :: p
+  !
+  if (sb%buf_idx <= sb%buf_len) then
+    p = sb%buf_start_pos + int(sb%buf_idx - 1, int64)
+    call stream_seek_pos(iunit, p, ierr)
+  else
+    ierr = 0
+  end if
+  call sbuf_invalidate(sb)
+end subroutine sbuf_sync_unit
+!
+!###############################################################################
+!
+subroutine sbuf_seek(sb, iunit, target_pos, ierr)
+  type(stream_buf_t), intent(inout) :: sb
+  integer,            intent(in)    :: iunit
+  integer(int64),     intent(in)    :: target_pos
+  integer,            intent(out)   :: ierr
+  call sbuf_invalidate(sb)
+  call stream_seek_pos(iunit, target_pos, ierr)
+end subroutine sbuf_seek
+!
+!###############################################################################
+!
+subroutine sbuf_readline(sb, iunit, line, eof)
+  !
+  ! Buffered, arbitrary-length line reader (handles LF and CRLF without
+  ! truncation, even for high-order Hex-125/Hex-216 ASCII lines).
+  ! Uses cached file_size (inquired once on open) and geometric buffer growth
+  ! to avoid per-chunk fstat syscalls and O(L^2) string reallocation.
+  !
+  type(stream_buf_t),            intent(inout) :: sb
+  integer,                       intent(in)    :: iunit
+  character(len=:), allocatable, intent(out)   :: line
+  logical(lk),                   intent(out)   :: eof
+  !
+  integer :: ierr, nl_rel, seg_end, n_req, seg_len, acc_len, cap, new_cap
+  integer(int64) :: pos_before, n_rem
+  character(len=:), allocatable :: acc, tmp
+  character(len=*), parameter :: pname = "sbuf_readline"
+  !
+continue
+  !
+  eof = fals
+  cap = 256
+  allocate (character(len=cap) :: acc)
+  acc_len = 0
+  !
+  do
+    if (sb%buf_idx > sb%buf_len) then
+      inquire (iunit, pos=pos_before)
+      if (sb%file_size < 0_int64) then
+        inquire (iunit, size=sb%file_size)
+      end if
+      if (sb%file_size < 0_int64 .or. pos_before > sb%file_size) then
+        sb%buf_len = 0
+        sb%buf_idx = 1
+        if (acc_len == 0) eof = true
+        exit
+      end if
+      n_rem = sb%file_size - pos_before + 1_int64
+      n_req = int(min(int(GMSH_STREAM_BUF_SIZE, int64), n_rem))
+      read (iunit, iostat=ierr) sb%buf(1:n_req)
+      if (ierr /= 0) then
+        call check_gmsh_io(ierr, pname, "buffered stream read")
+      end if
+      sb%buf_start_pos = pos_before
+      sb%buf_len = n_req
+      sb%buf_idx = 1
+    end if
+    !
+    nl_rel = index(sb%buf(sb%buf_idx:sb%buf_len), achar(10))
+    if (nl_rel > 0) then
+      seg_end = sb%buf_idx + nl_rel - 2
+      if (seg_end >= sb%buf_idx) then
+        seg_len = seg_end - sb%buf_idx + 1
+        if (acc_len + seg_len > cap) then
+          new_cap = max(cap * 2, acc_len + seg_len)
+          allocate (character(len=new_cap) :: tmp)
+          if (acc_len > 0) tmp(1:acc_len) = acc(1:acc_len)
+          call move_alloc(from=tmp, to=acc)
+          cap = new_cap
+        end if
+        acc(acc_len+1:acc_len+seg_len) = sb%buf(sb%buf_idx:seg_end)
+        acc_len = acc_len + seg_len
+      end if
+      sb%buf_idx = sb%buf_idx + nl_rel
+      exit
+    else
+      seg_end = sb%buf_len
+      if (seg_end >= sb%buf_idx) then
+        seg_len = seg_end - sb%buf_idx + 1
+        if (acc_len + seg_len > cap) then
+          new_cap = max(cap * 2, acc_len + seg_len)
+          allocate (character(len=new_cap) :: tmp)
+          if (acc_len > 0) tmp(1:acc_len) = acc(1:acc_len)
+          call move_alloc(from=tmp, to=acc)
+          cap = new_cap
+        end if
+        acc(acc_len+1:acc_len+seg_len) = sb%buf(sb%buf_idx:seg_end)
+        acc_len = acc_len + seg_len
+      end if
+      sb%buf_idx = sb%buf_len + 1
+    end if
+  end do
+  !
+  ! Strip single trailing CR from CRLF line endings
+  !
+  if (acc_len > 0) then
+    if (acc(acc_len:acc_len) == achar(13)) acc_len = acc_len - 1
+  end if
+  !
+  if (acc_len > 0) then
+    line = acc(1:acc_len)
+  else
+    line = ""
+  end if
+  !
+end subroutine sbuf_readline
+!
+!###############################################################################
+!
+subroutine read_stream_int32_scalar(iunit, val, ierr)
+  integer,        intent(in)  :: iunit
+  integer(int32), intent(out) :: val
+  integer,        intent(out) :: ierr
+  read (iunit, iostat=ierr) val
+  if (ierr == 0 .and. gmsh_swap_endian) val = swap_int32(val)
+end subroutine read_stream_int32_scalar
+!
+!###############################################################################
+!
+subroutine read_stream_int32_array(iunit, vals, n, ierr)
+  integer,        intent(in)  :: iunit, n
+  integer(int32), intent(out) :: vals(n)
+  integer,        intent(out) :: ierr
+  integer :: k
+  if (n <= 0) then
+    ierr = 0
+    return
+  end if
+  read (iunit, iostat=ierr) vals(1:n)
+  if (ierr == 0 .and. gmsh_swap_endian) then
+    do k = 1,n
+      vals(k) = swap_int32(vals(k))
+    end do
+  end if
+end subroutine read_stream_int32_array
+!
+!###############################################################################
+!
+subroutine read_stream_size_t_scalar(iunit, val, ierr)
+  integer,        intent(in)  :: iunit
+  integer(int64), intent(out) :: val
+  integer,        intent(out) :: ierr
+  integer(int32) :: v32
+  integer(int64), parameter :: u32_mask = int(Z'FFFFFFFF', int64)
+  if (gmsh_data_size == 4) then
+    read (iunit, iostat=ierr) v32
+    if (ierr == 0) then
+      if (gmsh_swap_endian) v32 = swap_int32(v32)
+      val = iand(int(v32, int64), u32_mask)
+    else
+      val = 0_int64
+    end if
+  else
+    read (iunit, iostat=ierr) val
+    if (ierr == 0 .and. gmsh_swap_endian) val = swap_int64(val)
+  end if
+end subroutine read_stream_size_t_scalar
+!
+!###############################################################################
+!
+subroutine read_stream_size_t_array(iunit, vals, n, ierr)
+  integer,        intent(in)  :: iunit, n
+  integer(int64), intent(out) :: vals(n)
+  integer,        intent(out) :: ierr
+  integer(int32), allocatable :: v32(:)
+  integer :: k, aerr
+  integer(int64), parameter :: u32_mask = int(Z'FFFFFFFF', int64)
+  character(len=*), parameter :: pname = "read_stream_size_t_array"
+  if (n <= 0) then
+    ierr = 0
+    return
+  end if
+  if (gmsh_data_size == 4) then
+    allocate (v32(n), stat=aerr, errmsg=error_message)
+    call alloc_error(pname,"v32",1,__LINE__,__FILE__,aerr,error_message)
+    read (iunit, iostat=ierr) v32(1:n)
+    if (ierr == 0) then
+      if (gmsh_swap_endian) then
+        do k = 1,n
+          vals(k) = iand(int(swap_int32(v32(k)), int64), u32_mask)
+        end do
+      else
+        do k = 1,n
+          vals(k) = iand(int(v32(k), int64), u32_mask)
+        end do
+      end if
+    end if
+    deallocate (v32, stat=aerr, errmsg=error_message)
+    call alloc_error(pname,"v32",2,__LINE__,__FILE__,aerr,error_message)
+  else
+    read (iunit, iostat=ierr) vals(1:n)
+    if (ierr == 0 .and. gmsh_swap_endian) then
+      do k = 1,n
+        vals(k) = swap_int64(vals(k))
+      end do
+    end if
+  end if
+end subroutine read_stream_size_t_array
+!
+!###############################################################################
+!
+subroutine read_stream_real64_array(iunit, vals, n, ierr)
+  integer,      intent(in)  :: iunit, n
+  real(real64), intent(out) :: vals(n)
+  integer,      intent(out) :: ierr
+  integer :: k
+  if (n <= 0) then
+    ierr = 0
+    return
+  end if
+  read (iunit, iostat=ierr) vals(1:n)
+  if (ierr == 0 .and. gmsh_swap_endian) then
+    do k = 1,n
+      vals(k) = swap_real64(vals(k))
+    end do
+  end if
+end subroutine read_stream_real64_array
+!
+!###############################################################################
+!
+subroutine stream_skip_bytes(iunit, nbytes, ierr)
+  integer,        intent(in)  :: iunit
+  integer(int64), intent(in)  :: nbytes
+  integer,        intent(out) :: ierr
+  integer(int64) :: cur_pos, new_pos
+  character(len=1) :: c1
+  if (nbytes < 0_int64) then
+    ierr = -2
+    return
+  else if (nbytes == 0_int64) then
+    ierr = 0
+    return
+  end if
+  inquire (iunit, pos=cur_pos)
+  new_pos = cur_pos + nbytes
+  if (new_pos <= cur_pos) then
+    ierr = -3
+    return
+  end if
+  read (iunit, pos=new_pos-1_int64, iostat=ierr) c1
+end subroutine stream_skip_bytes
+!
+!###############################################################################
+!
+subroutine check_gmsh_io(ierr, caller, context)
+  integer,          intent(in) :: ierr
+  character(len=*), intent(in) :: caller, context
+  if (ierr /= 0) then
+    write (error_message,'(a,a,a,i0,a)') &
+      "ERROR: MSH 4.1 I/O failure while reading ", trim(context), &
+      " (iostat=", ierr, ")."
+    call stop_gfr(abort,caller,__LINE__,__FILE__,error_message)
+  end if
+end subroutine check_gmsh_io
+!
+!###############################################################################
+!
+recursive subroutine qsort_i64_i32(keys, vals, lo, hi, vals2)
+  !
+  ! In-place quicksort sorting keys(lo:hi) ascending and permuting vals(lo:hi)
+  ! (and optional vals2(lo:hi)). Uses overflow-safe midpoint lo + (hi - lo)/2.
+  !
+  integer(int64), intent(inout) :: keys(:)
+  integer,        intent(inout) :: vals(:)
+  integer,        intent(in)    :: lo, hi
+  integer, optional, intent(inout) :: vals2(:)
+  integer :: i, j, tv
+  integer(int64) :: pivot, tk
+  !
+  if (lo >= hi) return
+  pivot = keys(lo + (hi - lo)/2)
+  i = lo
+  j = hi
+  do
+    do while (keys(i) < pivot)
+      i = i + 1
+    end do
+    do while (keys(j) > pivot)
+      j = j - 1
+    end do
+    if (i <= j) then
+      tk = keys(i); keys(i) = keys(j); keys(j) = tk
+      tv = vals(i); vals(i) = vals(j); vals(j) = tv
+      if (present(vals2)) then
+        tv = vals2(i); vals2(i) = vals2(j); vals2(j) = tv
+      end if
+      i = i + 1
+      j = j - 1
+    end if
+    if (i > j) exit
+  end do
+  if (lo < j) call qsort_i64_i32(keys, vals, lo, j, vals2)
+  if (i < hi) call qsort_i64_i32(keys, vals, i, hi, vals2)
+end subroutine qsort_i64_i32
+!
+!###############################################################################
+!
+pure function bsearch_i64_idx(keys, n, target_key) result(idx_out)
+  integer(int64), intent(in) :: keys(:)
+  integer,        intent(in) :: n
+  integer(int64), intent(in) :: target_key
+  integer :: idx_out
+  integer :: lo, hi, mid
+  idx_out = 0
+  lo = 1
+  hi = n
+  do while (lo <= hi)
+    mid = lo + (hi - lo) / 2
+    if (keys(mid) == target_key) then
+      idx_out = mid
+      return
+    else if (keys(mid) < target_key) then
+      lo = mid + 1
+    else
+      hi = mid - 1
+    end if
+  end do
+end function bsearch_i64_idx
+!
+!###############################################################################
+!
+pure function lookup_node_compact_idx(tag) result(idx)
+  integer(int64), intent(in) :: tag
+  integer :: idx, k
+  if (tag <= 0_int64) then
+    idx = 0
+    return
+  end if
+  if (node_tag_map%mode == 0) then
+    if (tag >= 1_int64 .and. tag <= node_tag_map%max_tag) then
+      idx = int(tag)
+    else
+      idx = 0
+    end if
+  else if (node_tag_map%mode == 1) then
+    if (tag >= node_tag_map%min_tag .and. tag <= node_tag_map%max_tag) then
+      idx = node_tag_map%direct(int(tag - node_tag_map%min_tag + 1_int64))
+    else
+      idx = 0
+    end if
+  else
+    k = bsearch_i64_idx(node_tag_map%keys, node_tag_map%count, tag)
+    if (k > 0) then
+      idx = node_tag_map%vals(k)
+    else
+      idx = 0
+    end if
+  end if
+end function lookup_node_compact_idx
+!
+!###############################################################################
+!
+pure subroutine lookup_entity_info(edim, etag, ptag, nphys_out, found)
+  integer,        intent(in)  :: edim
+  integer(int64), intent(in)  :: etag
+  integer,        intent(out) :: ptag, nphys_out
+  logical(lk),    intent(out) :: found
+  integer :: k
+  ptag = 0
+  nphys_out = 0
+  found = fals
+  if (edim < 1 .or. edim > 3) return
+  if (entity_maps(edim)%count <= 0) return
+  k = bsearch_i64_idx(entity_maps(edim)%entity_tags, entity_maps(edim)%count, etag)
+  if (k > 0) then
+    found = true
+    ptag = entity_maps(edim)%phys_tags(k)
+    nphys_out = entity_maps(edim)%nphys(k)
+  end if
+end subroutine lookup_entity_info
+!
+!###############################################################################
+!
+subroutine read_gmsh_v41_gridfile(gridfile, file_type, data_size)
+  !
+  ! Read a Gmsh MSH 4.1 grid file (ASCII or binary, int32 or int64 size_t,
+  ! with automatic endianness byte-swapping) and populate grid%xyz,
+  ! grid%elem, and phys_grps for create_solver_geom_arrays_gmsh.
+  !
+  !.. Formal Arguments ..
+  character(len=*), intent(in) :: gridfile
+  integer,          intent(in) :: file_type
+  integer,          intent(in) :: data_size
+  !
+  !.. Local Scalars ..
+  integer :: ierr, d, k
+  integer(int32) :: sentinel
+  integer(int64) :: pos_after_hdr, pos_phys, pos_ent, pos_nodes, pos_elem
+  logical(lk) :: eof, found_phys, found_ent, found_nodes, found_elem
+  character(len=:), allocatable :: line, trimmed
+  character(len=256) :: sec_name
+  !
+  !.. Local Parameters ..
+  character(len=*), parameter :: pname = "read_gmsh_v41_gridfile"
+  !
+continue
+  !
+  call debug_timer(entering_procedure,pname)
+  !
+  if (file_type /= 0 .and. file_type /= 1) then
+    write (error_message,1) file_type
+    call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+  end if
+  !
+  if (data_size /= 4 .and. data_size /= 8) then
+    write (error_message,2) data_size
+    call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+  end if
+  !
+  gmsh_is_v41 = true
+  gmsh_file_type = file_type
+  gmsh_data_size = data_size
+  gmsh_is_binary = (file_type == 1)
+  gmsh_swap_endian = fals
+  !
+  pos_phys  = 0_int64
+  pos_ent   = 0_int64
+  pos_nodes = 0_int64
+  pos_elem  = 0_int64
+  found_phys  = fals
+  found_ent   = fals
+  found_nodes = fals
+  found_elem  = fals
+  !
+  ! Open stream unit for both ASCII and binary MSH 4.1 so byte offsets work
+  ! identically and section order never matters.
+  !
+  open (newunit=iogmsh,file=gridfile,status="old",action="read", &
+                       access="stream",form="unformatted", &
+                       iostat=ierr,iomsg=error_message)
+  call io_error(pname,gridfile,1,__LINE__,__FILE__,ierr,error_message)
+  call sbuf_invalidate(gmsh_sbuf)
+  inquire (iogmsh, size=gmsh_sbuf%file_size)
+  !
+  ! Pass 0: index section start offsets and validate $MeshFormat sentinel
+  !
+  do
+    call sbuf_readline(gmsh_sbuf, iogmsh, line, eof)
+    if (eof) exit
+    trimmed = trim(adjustl(line))
+    if (len(trimmed) == 0) cycle
+    if (trimmed(1:1) /= "$") cycle
+    sec_name = uppercase(trimmed(2:min(len(trimmed),256)))
+    if (len_trim(sec_name) >= 3) then
+      if (sec_name(1:3) == "END") cycle
+    end if
+    !
+    pos_after_hdr = sbuf_pos(gmsh_sbuf, iogmsh)
+    !
+    select case (trim(sec_name))
+      case ("MESHFORMAT")
+        call sbuf_readline(gmsh_sbuf, iogmsh, line, eof)
+        if (eof) then
+          write (error_message,3)
+          call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+        end if
+        if (gmsh_is_binary) then
+          call sbuf_sync_unit(gmsh_sbuf, iogmsh, ierr)
+          call check_gmsh_io(ierr, pname, "$MeshFormat binary sync")
+          read (iogmsh, iostat=ierr) sentinel
+          if (ierr /= 0) then
+            write (error_message,3)
+            call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+          end if
+          if (sentinel == 1_int32) then
+            gmsh_swap_endian = fals
+          else if (swap_int32(sentinel) == 1_int32) then
+            gmsh_swap_endian = true
+          else
+            write (error_message,4) sentinel
+            call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+          end if
+        end if
+        ! Handle both presence and absence of optional LF before $EndMeshFormat
+        do
+          call sbuf_readline(gmsh_sbuf, iogmsh, line, eof)
+          if (eof) then
+            write (error_message,3)
+            call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+          end if
+          trimmed = uppercase(trim(adjustl(line)))
+          if (len(trimmed) == 0) cycle
+          if (trimmed /= "$ENDMESHFORMAT") then
+            write (error_message,3)
+            call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+          end if
+          exit
+        end do
+        meshformat_successful = true
+        !
+      case ("PHYSICALNAMES")
+        found_phys = true
+        pos_phys = pos_after_hdr
+        call skip_gmsh_v41_text_section(iogmsh, "PHYSICALNAMES")
+        !
+      case ("ENTITIES")
+        found_ent = true
+        pos_ent = pos_after_hdr
+        call skip_gmsh_v41_entities(iogmsh)
+        !
+      case ("NODES")
+        found_nodes = true
+        pos_nodes = pos_after_hdr
+        call skip_gmsh_v41_nodes(iogmsh)
+        !
+      case ("ELEMENTS")
+        found_elem = true
+        pos_elem = pos_after_hdr
+        call skip_gmsh_v41_elements(iogmsh)
+        !
+      case ("PERIODIC")
+        call skip_gmsh_v41_periodic(iogmsh)
+        !
+      case default
+        call skip_gmsh_v41_text_section(iogmsh, trim(sec_name))
+        !
+    end select
+  end do
+  !
+  if (.not. meshformat_successful .or. .not. found_ent .or. &
+      .not. found_nodes .or. .not. found_elem) then
+    write (error_message,5)
+    call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+  end if
+  !
+  ! Parse in dependency order regardless of file section ordering:
+  !   1. $PhysicalNames (optional if mesh uses only synthesized default interior)
+  !   2. $Entities      (populates entity_maps(1:3) unconditionally)
+  !   3. $Nodes         (finalizes nr, compacts node tags, builds grid%xyz)
+  !   4. $Elements      (two-pass; enforces physical-tag rules only on active entities)
+  !
+  if (found_phys) then
+    call sbuf_seek(gmsh_sbuf, iogmsh, pos_phys, ierr)
+    call check_gmsh_io(ierr, pname, "seek $PhysicalNames")
+    call read_gmsh_v41_section_physicalnames(iogmsh)
+  else
+    allocate (phys_grps(0), stat=ierr, errmsg=error_message)
+    call alloc_error(pname,"phys_grps",1,__LINE__,__FILE__,ierr,error_message)
+    physicalnames_successful = true
+  end if
+  !
+  call sbuf_seek(gmsh_sbuf, iogmsh, pos_ent, ierr)
+  call check_gmsh_io(ierr, pname, "seek $Entities")
+  call read_gmsh_v41_section_entities(iogmsh)
+  !
+  ! Sort entity maps for O(log N) lookup and reject duplicate entityTags
+  !
+  do d = 1,3
+    if (entity_maps(d)%count > 1) then
+      call qsort_i64_i32(entity_maps(d)%entity_tags, &
+                         entity_maps(d)%phys_tags, &
+                         1, entity_maps(d)%count, &
+                         entity_maps(d)%nphys)
+      do k = 2,entity_maps(d)%count
+        if (entity_maps(d)%entity_tags(k) == entity_maps(d)%entity_tags(k-1)) then
+          write (error_message,'(a,i0,a,i0,a)') &
+            "ERROR: Duplicate entity tag ", entity_maps(d)%entity_tags(k), &
+            " in MSH 4.1 $Entities (dim=", d, ")."
+          call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+        end if
+      end do
+    end if
+  end do
+  !
+  call sbuf_seek(gmsh_sbuf, iogmsh, pos_nodes, ierr)
+  call check_gmsh_io(ierr, pname, "seek $Nodes")
+  call read_gmsh_v41_section_nodes(iogmsh)
+  !
+  call sbuf_seek(gmsh_sbuf, iogmsh, pos_elem, ierr)
+  call check_gmsh_io(ierr, pname, "seek $Elements")
+  call read_gmsh_v41_section_elements(iogmsh, pos_elem)
+  !
+  close (iogmsh, iostat=ierr, iomsg=error_message)
+  call io_error(pname,gridfile,2,__LINE__,__FILE__,ierr,error_message)
+  call sbuf_invalidate(gmsh_sbuf)
+  gmsh_sbuf%file_size = -1_int64
+  !
+  call debug_timer(leaving_procedure,pname)
+  !
+  1 format ("ERROR: Unsupported MSH 4.1 file_type = ",i0," (expected 0=ASCII or 1=binary).")
+  2 format ("ERROR: Unsupported MSH 4.1 data_size = ",i0," (expected 4 or 8 bytes).")
+  3 format ("ERROR: Malformed $MeshFormat section in MSH 4.1 grid file.")
+  4 format ("ERROR: Invalid MSH 4.1 binary endianness sentinel = ",i0,".")
+  5 format ("ERROR: MSH 4.1 grid file missing required section(s) ($MeshFormat/$Entities/$Nodes/$Elements).")
+  !
+end subroutine read_gmsh_v41_gridfile
+!
+!###############################################################################
+!
+subroutine skip_gmsh_v41_text_section(iunit, sec_name)
+  integer,          intent(in) :: iunit
+  character(len=*), intent(in) :: sec_name
+  character(len=:), allocatable :: line, trimmed
+  character(len=256) :: end_tag
+  logical(lk) :: eof
+  character(len=*), parameter :: pname = "skip_gmsh_v41_text_section"
+  !
+  end_tag = "$END"//uppercase(trim(sec_name))
+  do
+    call sbuf_readline(gmsh_sbuf, iunit, line, eof)
+    if (eof) then
+      write (error_message,'(a,a,a)') &
+        "ERROR: Premature EOF before ", trim(end_tag), " in MSH 4.1 grid file."
+      call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+    end if
+    trimmed = uppercase(trim(adjustl(line)))
+    if (trimmed == trim(end_tag)) return
+  end do
+end subroutine skip_gmsh_v41_text_section
+!
+!###############################################################################
+!
+subroutine skip_gmsh_v41_entities(iunit)
+  integer, intent(in) :: iunit
+  integer(int64) :: npts_e, ncrv, nsrf, nvol, k, nphys, nbnd
+  integer(int32) :: etag
+  real(real64)   :: bbox(6)
+  integer        :: ierr
+  character(len=*), parameter :: pname = "skip_gmsh_v41_entities"
+  !
+  if (.not. gmsh_is_binary) then
+    call skip_gmsh_v41_text_section(iunit, "ENTITIES")
+    return
+  end if
+  !
+  call sbuf_sync_unit(gmsh_sbuf, iunit, ierr)
+  call check_gmsh_io(ierr, pname, "sync $Entities")
+  !
+  call read_stream_size_t_scalar(iunit, npts_e, ierr)
+  call check_gmsh_io(ierr, pname, "$Entities npts")
+  call read_stream_size_t_scalar(iunit, ncrv,   ierr)
+  call check_gmsh_io(ierr, pname, "$Entities ncrv")
+  call read_stream_size_t_scalar(iunit, nsrf,   ierr)
+  call check_gmsh_io(ierr, pname, "$Entities nsrf")
+  call read_stream_size_t_scalar(iunit, nvol,   ierr)
+  call check_gmsh_io(ierr, pname, "$Entities nvol")
+  if (npts_e < 0_int64 .or. ncrv < 0_int64 .or. nsrf < 0_int64 .or. nvol < 0_int64) then
+    call check_gmsh_io(-1, pname, "$Entities negative count")
+  end if
+  !
+  do k = 1_int64, npts_e
+    call read_stream_int32_scalar(iunit, etag, ierr)
+    call check_gmsh_io(ierr, pname, "$Entities point tag")
+    call read_stream_real64_array(iunit, bbox, 3, ierr)
+    call check_gmsh_io(ierr, pname, "$Entities point xyz")
+    call read_stream_size_t_scalar(iunit, nphys, ierr)
+    call check_gmsh_io(ierr, pname, "$Entities point nphys")
+    if (nphys < 0_int64) call check_gmsh_io(-1, pname, "$Entities negative nphys")
+    call stream_skip_bytes(iunit, nphys * 4_int64, ierr)
+    call check_gmsh_io(ierr, pname, "$Entities point ptags")
+  end do
+  !
+  do k = 1_int64, ncrv + nsrf + nvol
+    call read_stream_int32_scalar(iunit, etag, ierr)
+    call check_gmsh_io(ierr, pname, "$Entities entity tag")
+    call read_stream_real64_array(iunit, bbox, 6, ierr)
+    call check_gmsh_io(ierr, pname, "$Entities entity bbox")
+    call read_stream_size_t_scalar(iunit, nphys, ierr)
+    call check_gmsh_io(ierr, pname, "$Entities entity nphys")
+    if (nphys < 0_int64) call check_gmsh_io(-1, pname, "$Entities negative nphys")
+    call stream_skip_bytes(iunit, nphys * 4_int64, ierr)
+    call check_gmsh_io(ierr, pname, "$Entities entity ptags")
+    call read_stream_size_t_scalar(iunit, nbnd, ierr)
+    call check_gmsh_io(ierr, pname, "$Entities entity nbnd")
+    if (nbnd < 0_int64) call check_gmsh_io(-1, pname, "$Entities negative nbnd")
+    call stream_skip_bytes(iunit, nbnd * 4_int64, ierr)
+    call check_gmsh_io(ierr, pname, "$Entities entity btags")
+  end do
+  !
+  call skip_gmsh_v41_text_section(iunit, "ENTITIES")
+end subroutine skip_gmsh_v41_entities
+!
+!###############################################################################
+!
+subroutine skip_gmsh_v41_nodes(iunit)
+  integer, intent(in) :: iunit
+  integer(int64) :: nblocks, nnodes, mintag, maxtag, ib, nb, rec_bytes
+  integer(int32) :: edim, etag, param
+  integer        :: ierr
+  character(len=*), parameter :: pname = "skip_gmsh_v41_nodes"
+  !
+  if (.not. gmsh_is_binary) then
+    call skip_gmsh_v41_text_section(iunit, "NODES")
+    return
+  end if
+  !
+  call sbuf_sync_unit(gmsh_sbuf, iunit, ierr)
+  call check_gmsh_io(ierr, pname, "sync $Nodes")
+  !
+  call read_stream_size_t_scalar(iunit, nblocks, ierr)
+  call check_gmsh_io(ierr, pname, "$Nodes nblocks")
+  call read_stream_size_t_scalar(iunit, nnodes,  ierr)
+  call check_gmsh_io(ierr, pname, "$Nodes nnodes")
+  call read_stream_size_t_scalar(iunit, mintag,  ierr)
+  call check_gmsh_io(ierr, pname, "$Nodes mintag")
+  call read_stream_size_t_scalar(iunit, maxtag,  ierr)
+  call check_gmsh_io(ierr, pname, "$Nodes maxtag")
+  if (nblocks < 0_int64) call check_gmsh_io(-1, pname, "$Nodes negative nblocks")
+  !
+  do ib = 1_int64, nblocks
+    call read_stream_int32_scalar(iunit, edim,  ierr)
+    call check_gmsh_io(ierr, pname, "$Nodes block edim")
+    call read_stream_int32_scalar(iunit, etag,  ierr)
+    call check_gmsh_io(ierr, pname, "$Nodes block etag")
+    call read_stream_int32_scalar(iunit, param, ierr)
+    call check_gmsh_io(ierr, pname, "$Nodes block param")
+    call read_stream_size_t_scalar(iunit, nb,   ierr)
+    call check_gmsh_io(ierr, pname, "$Nodes block nb")
+    if (edim < 0_int32 .or. edim > 3_int32 .or. nb < 0_int64) then
+      call check_gmsh_io(-1, pname, "$Nodes invalid block header")
+    end if
+    rec_bytes = int(gmsh_data_size, int64) + 24_int64
+    if (param == 1_int32 .and. edim > 0_int32) then
+      rec_bytes = rec_bytes + int(edim, int64) * 8_int64
+    end if
+    call stream_skip_bytes(iunit, nb * rec_bytes, ierr)
+    call check_gmsh_io(ierr, pname, "$Nodes block payload")
+  end do
+  !
+  call skip_gmsh_v41_text_section(iunit, "NODES")
+end subroutine skip_gmsh_v41_nodes
+!
+!###############################################################################
+!
+subroutine skip_gmsh_v41_elements(iunit)
+  integer, intent(in) :: iunit
+  integer(int64) :: nblocks, nelems, mintag, maxtag, ib, nb, rec_bytes
+  integer(int32) :: edim, etag, etype
+  integer        :: ierr, npts_e
+  type(prop_t)   :: prop
+  character(len=*), parameter :: pname = "skip_gmsh_v41_elements"
+  !
+  if (.not. gmsh_is_binary) then
+    call skip_gmsh_v41_text_section(iunit, "ELEMENTS")
+    return
+  end if
+  !
+  call sbuf_sync_unit(gmsh_sbuf, iunit, ierr)
+  call check_gmsh_io(ierr, pname, "sync $Elements")
+  !
+  call read_stream_size_t_scalar(iunit, nblocks, ierr)
+  call check_gmsh_io(ierr, pname, "$Elements nblocks")
+  call read_stream_size_t_scalar(iunit, nelems,  ierr)
+  call check_gmsh_io(ierr, pname, "$Elements nelems")
+  call read_stream_size_t_scalar(iunit, mintag,  ierr)
+  call check_gmsh_io(ierr, pname, "$Elements mintag")
+  call read_stream_size_t_scalar(iunit, maxtag,  ierr)
+  call check_gmsh_io(ierr, pname, "$Elements maxtag")
+  if (nblocks < 0_int64) call check_gmsh_io(-1, pname, "$Elements negative nblocks")
+  !
+  do ib = 1_int64, nblocks
+    call read_stream_int32_scalar(iunit, edim,  ierr)
+    call check_gmsh_io(ierr, pname, "$Elements block edim")
+    call read_stream_int32_scalar(iunit, etag,  ierr)
+    call check_gmsh_io(ierr, pname, "$Elements block etag")
+    call read_stream_int32_scalar(iunit, etype, ierr)
+    call check_gmsh_io(ierr, pname, "$Elements block etype")
+    call read_stream_size_t_scalar(iunit, nb,   ierr)
+    call check_gmsh_io(ierr, pname, "$Elements block nb")
+    if (nb < 0_int64) call check_gmsh_io(-1, pname, "$Elements negative nb")
+    prop = element_properties(int(etype))
+    npts_e = prop%npts
+    if (npts_e < 0) then
+      write (error_message,'(a,i0,a)') &
+        "ERROR: Unsupported or variable-node Gmsh element type ", etype, &
+        " in binary MSH 4.1 $Elements section (polygons/polyhedra are not supported)."
+      call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+    end if
+    rec_bytes = int(1 + npts_e, int64) * int(gmsh_data_size, int64)
+    call stream_skip_bytes(iunit, nb * rec_bytes, ierr)
+    call check_gmsh_io(ierr, pname, "$Elements block payload")
+  end do
+  !
+  call skip_gmsh_v41_text_section(iunit, "ELEMENTS")
+end subroutine skip_gmsh_v41_elements
+!
+!###############################################################################
+!
+subroutine skip_gmsh_v41_periodic(iunit)
+  integer, intent(in) :: iunit
+  integer(int64) :: nlinks, k, naff, ncorr
+  integer(int32) :: edim, etag, mtag
+  integer        :: ierr
+  character(len=*), parameter :: pname = "skip_gmsh_v41_periodic"
+  !
+  if (.not. gmsh_is_binary) then
+    call skip_gmsh_v41_text_section(iunit, "PERIODIC")
+    return
+  end if
+  !
+  call sbuf_sync_unit(gmsh_sbuf, iunit, ierr)
+  call check_gmsh_io(ierr, pname, "sync $Periodic")
+  !
+  call read_stream_size_t_scalar(iunit, nlinks, ierr)
+  call check_gmsh_io(ierr, pname, "$Periodic nlinks")
+  if (nlinks < 0_int64) call check_gmsh_io(-1, pname, "$Periodic negative nlinks")
+  do k = 1_int64, nlinks
+    call read_stream_int32_scalar(iunit, edim, ierr)
+    call check_gmsh_io(ierr, pname, "$Periodic edim")
+    call read_stream_int32_scalar(iunit, etag, ierr)
+    call check_gmsh_io(ierr, pname, "$Periodic etag")
+    call read_stream_int32_scalar(iunit, mtag, ierr)
+    call check_gmsh_io(ierr, pname, "$Periodic mtag")
+    call read_stream_size_t_scalar(iunit, naff, ierr)
+    call check_gmsh_io(ierr, pname, "$Periodic naff")
+    if (naff < 0_int64) call check_gmsh_io(-1, pname, "$Periodic negative naff")
+    call stream_skip_bytes(iunit, naff * 8_int64, ierr)
+    call check_gmsh_io(ierr, pname, "$Periodic affine")
+    call read_stream_size_t_scalar(iunit, ncorr, ierr)
+    call check_gmsh_io(ierr, pname, "$Periodic ncorr")
+    if (ncorr < 0_int64) call check_gmsh_io(-1, pname, "$Periodic negative ncorr")
+    call stream_skip_bytes(iunit, ncorr * 2_int64 * int(gmsh_data_size, int64), ierr)
+    call check_gmsh_io(ierr, pname, "$Periodic pairs")
+  end do
+  !
+  call skip_gmsh_v41_text_section(iunit, "PERIODIC")
+end subroutine skip_gmsh_v41_periodic
+!
+!###############################################################################
+!
+subroutine append_default_interior_phys_grp(caller)
+  use geomvar_mod, only : nr
+  character(len=*), intent(in) :: caller
+  type(phys_t), allocatable :: tmp(:)
+  integer :: nold, ierr, new_id
+  !
+  nold = 0
+  if (allocated(phys_grps)) nold = size(phys_grps)
+  if (nold > 0) then
+    if (maxval(phys_grps(:)%phys_id) >= huge(0)) then
+      call stop_gfr(abort,caller,__LINE__,__FILE__, &
+                    "Cannot synthesize default INTERIOR physical group: phys_id overflow.")
+    end if
+    new_id = max(0, maxval(phys_grps(:)%phys_id)) + 1
+  else
+    new_id = 1
+  end if
+  default_interior_phys_id = new_id
+  !
+  allocate (tmp(1:nold+1), stat=ierr, errmsg=error_message)
+  call alloc_error(caller,"tmp_phys_grps",1,__LINE__,__FILE__,ierr,error_message)
+  if (nold > 0) tmp(1:nold) = phys_grps(1:nold)
+  tmp(nold+1)%phys_dim = nr
+  tmp(nold+1)%phys_id  = new_id
+  tmp(nold+1)%ibc      = bc_string_to_integer("INTERIOR")
+  tmp(nold+1)%phys_nam = "INTERIOR"
+  call move_alloc(from=tmp, to=phys_grps)
+  !
+  if (mypnum == glb_root) then
+    write (iout,'(a,i0,a)') &
+      " WARNING: MSH 4.1 volume entity had 0 physical tags; synthesized default INTERIOR physical group id=", &
+      new_id, "."
+  end if
+end subroutine append_default_interior_phys_grp
+!
+!###############################################################################
+!
+subroutine read_gmsh_v41_section_physicalnames(iunit)
+  integer, intent(in) :: iunit
+  integer :: i, j, n, ierr, phys_dim, phys_id, num_phys_grps
+  character(len=:), allocatable :: line
+  character(len=256) :: phys_nam
+  logical(lk) :: eof
+  character(len=*), parameter :: delimiters(1:4) = (/"'",'"',",",achar(9)/)
+  character(len=*), parameter :: pname = "read_gmsh_v41_section_physicalnames"
+  !
+continue
+  !
+  call sbuf_readline(gmsh_sbuf, iunit, line, eof)
+  if (eof) then
+    write (error_message,'(a)') "ERROR: Premature EOF in MSH 4.1 $PhysicalNames."
+    call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+  end if
+  read (line,*,iostat=ierr) num_phys_grps
+  call check_gmsh_io(ierr, pname, "$PhysicalNames count")
+  if (num_phys_grps < 0) then
+    write (error_message,'(a,i0)') "ERROR: Negative numPhysicalNames = ", num_phys_grps
+    call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+  end if
+  !
+  allocate (phys_grps(1:num_phys_grps), stat=ierr, errmsg=error_message)
+  call alloc_error(pname,"phys_grps",1,__LINE__,__FILE__,ierr,error_message)
+  !
+  do n = 1,num_phys_grps
+    call sbuf_readline(gmsh_sbuf, iunit, line, eof)
+    if (eof) then
+      write (error_message,'(a)') "ERROR: Premature EOF reading MSH 4.1 $PhysicalNames entry."
+      call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+    end if
+    read (line,*,iostat=ierr) phys_dim, phys_id, phys_nam
+    call check_gmsh_io(ierr, pname, "$PhysicalNames entry")
+    if (phys_dim < 0 .or. phys_dim > 3) then
+      write (error_message,'(a,i0)') "ERROR: Invalid physical group dimension in $PhysicalNames: ", phys_dim
+      call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+    end if
+    do j = 1,n-1
+      if (phys_grps(j)%phys_dim == phys_dim .and. phys_grps(j)%phys_id == phys_id) then
+        write (error_message,'(a,i0,a,i0,a)') &
+          "ERROR: Duplicate (dim=", phys_dim, ", tag=", phys_id, ") in MSH 4.1 $PhysicalNames."
+        call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+      end if
+    end do
+    forall (i=1:len_trim(phys_nam), any(phys_nam(i:i)==delimiters)) &
+      phys_nam(i:i) = " "
+    phys_nam = uppercase(trim(adjustl(phys_nam)))
+    phys_grps(n)%phys_nam = phys_nam(1:min(len_trim(phys_nam),80))
+    phys_grps(n)%phys_dim = phys_dim
+    phys_grps(n)%phys_id  = phys_id
+    phys_grps(n)%ibc      = bc_string_to_integer(trim(phys_grps(n)%phys_nam))
+  end do
+  !
+  physicalnames_successful = true
+  !
+end subroutine read_gmsh_v41_section_physicalnames
+!
+!###############################################################################
+!
+subroutine read_gmsh_v41_section_entities(iunit)
+  !
+  ! Populate entity_maps(1:3) unconditionally with separate phys_tags(:) and
+  ! nphys(:) arrays so signed physicalTag values never alias multi-tag counts.
+  ! Physical-tag enforcement happens in $Elements only for entities that
+  ! actually emit elements (handles OpenCASCADE / Gmsh 5 CAD models with
+  ! unmeshed or internal entities cleanly).
+  !
+  integer, intent(in) :: iunit
+  integer(int64) :: npts_e, ncrv, nsrf, nvol, k, nphys, nbnd, n_dim(1:3)
+  integer(int32) :: etag, ptag_first
+  real(real64)   :: bbox(6)
+  integer        :: ierr, d, idx_d, ptag_use, nphys_use
+  character(len=:), allocatable :: line
+  logical(lk)    :: eof
+  character(len=*), parameter :: pname = "read_gmsh_v41_section_entities"
+  !
+continue
+  !
+  if (gmsh_is_binary) then
+    call sbuf_sync_unit(gmsh_sbuf, iunit, ierr)
+    call check_gmsh_io(ierr, pname, "sync $Entities")
+    call read_stream_size_t_scalar(iunit, npts_e, ierr)
+    call check_gmsh_io(ierr, pname, "$Entities npts")
+    call read_stream_size_t_scalar(iunit, ncrv,   ierr)
+    call check_gmsh_io(ierr, pname, "$Entities ncrv")
+    call read_stream_size_t_scalar(iunit, nsrf,   ierr)
+    call check_gmsh_io(ierr, pname, "$Entities nsrf")
+    call read_stream_size_t_scalar(iunit, nvol,   ierr)
+    call check_gmsh_io(ierr, pname, "$Entities nvol")
+  else
+    call sbuf_readline(gmsh_sbuf, iunit, line, eof)
+    if (eof) call check_gmsh_io(-1, pname, "$Entities header EOF")
+    read (line,*,iostat=ierr) npts_e, ncrv, nsrf, nvol
+    call check_gmsh_io(ierr, pname, "$Entities header")
+  end if
+  !
+  if (npts_e < 0_int64 .or. ncrv < 0_int64 .or. nsrf < 0_int64 .or. nvol < 0_int64) then
+    call check_gmsh_io(-1, pname, "$Entities negative count")
+  end if
+  !
+  gmsh_nvol_entities = nvol
+  n_dim(1) = ncrv
+  n_dim(2) = nsrf
+  n_dim(3) = nvol
+  !
+  do d = 1,3
+    entity_maps(d)%count = 0
+    if (n_dim(d) > int(huge(0), int64)) then
+      write (error_message,'(a,i0)') "ERROR: Entity count exceeds 32-bit index limit for dim=", d
+      call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+    end if
+    allocate (entity_maps(d)%entity_tags(1:max(1, int(n_dim(d)))), &
+              source=0_int64, stat=ierr, errmsg=error_message)
+    call alloc_error(pname,"entity_maps%entity_tags",1,__LINE__,__FILE__,ierr,error_message)
+    allocate (entity_maps(d)%phys_tags(1:max(1, int(n_dim(d)))), &
+              source=0, stat=ierr, errmsg=error_message)
+    call alloc_error(pname,"entity_maps%phys_tags",1,__LINE__,__FILE__,ierr,error_message)
+    allocate (entity_maps(d)%nphys(1:max(1, int(n_dim(d)))), &
+              source=0, stat=ierr, errmsg=error_message)
+    call alloc_error(pname,"entity_maps%nphys",1,__LINE__,__FILE__,ierr,error_message)
+  end do
+  !
+  ! Skip points (dim = 0)
+  !
+  do k = 1_int64, npts_e
+    if (gmsh_is_binary) then
+      call read_stream_int32_scalar(iunit, etag, ierr)
+      call check_gmsh_io(ierr, pname, "$Entities point tag")
+      call read_stream_real64_array(iunit, bbox, 3, ierr)
+      call check_gmsh_io(ierr, pname, "$Entities point xyz")
+      call read_stream_size_t_scalar(iunit, nphys, ierr)
+      call check_gmsh_io(ierr, pname, "$Entities point nphys")
+      if (nphys < 0_int64) call check_gmsh_io(-1, pname, "$Entities point negative nphys")
+      call stream_skip_bytes(iunit, nphys * 4_int64, ierr)
+      call check_gmsh_io(ierr, pname, "$Entities point ptags")
+    else
+      call sbuf_readline(gmsh_sbuf, iunit, line, eof)
+      if (eof) call check_gmsh_io(-1, pname, "$Entities point EOF")
+    end if
+  end do
+  !
+  ! Read curves (dim=1), surfaces (dim=2), volumes (dim=3)
+  !
+  do d = 1,3
+    do k = 1_int64, n_dim(d)
+      if (gmsh_is_binary) then
+        call read_stream_int32_scalar(iunit, etag, ierr)
+        call check_gmsh_io(ierr, pname, "$Entities entity tag")
+        call read_stream_real64_array(iunit, bbox, 6, ierr)
+        call check_gmsh_io(ierr, pname, "$Entities entity bbox")
+        call read_stream_size_t_scalar(iunit, nphys, ierr)
+        call check_gmsh_io(ierr, pname, "$Entities entity nphys")
+        if (nphys < 0_int64) call check_gmsh_io(-1, pname, "$Entities negative nphys")
+        if (nphys == 1_int64) then
+          call read_stream_int32_scalar(iunit, ptag_first, ierr)
+          call check_gmsh_io(ierr, pname, "$Entities entity ptag")
+          ptag_use = int(ptag_first)
+          nphys_use = 1
+        else if (nphys > 1_int64) then
+          call stream_skip_bytes(iunit, nphys * 4_int64, ierr)
+          call check_gmsh_io(ierr, pname, "$Entities entity ptags skip")
+          ptag_use = 0
+          nphys_use = int(min(nphys, int(huge(0), int64)))
+        else
+          ptag_use = 0
+          nphys_use = 0
+        end if
+        call read_stream_size_t_scalar(iunit, nbnd, ierr)
+        call check_gmsh_io(ierr, pname, "$Entities entity nbnd")
+        if (nbnd < 0_int64) call check_gmsh_io(-1, pname, "$Entities negative nbnd")
+        call stream_skip_bytes(iunit, nbnd * 4_int64, ierr)
+        call check_gmsh_io(ierr, pname, "$Entities entity btags skip")
+      else
+        call sbuf_readline(gmsh_sbuf, iunit, line, eof)
+        if (eof) call check_gmsh_io(-1, pname, "$Entities entity EOF")
+        nphys = 0_int64
+        read (line,*,iostat=ierr) etag, bbox(1:6), nphys
+        call check_gmsh_io(ierr, pname, "$Entities entity line")
+        if (nphys < 0_int64) call check_gmsh_io(-1, pname, "$Entities negative nphys")
+        if (nphys == 1_int64) then
+          read (line,*,iostat=ierr) etag, bbox(1:6), nphys, ptag_first
+          call check_gmsh_io(ierr, pname, "$Entities entity ptag")
+          ptag_use = int(ptag_first)
+          nphys_use = 1
+        else if (nphys > 1_int64) then
+          ptag_use = 0
+          nphys_use = int(min(nphys, int(huge(0), int64)))
+        else
+          ptag_use = 0
+          nphys_use = 0
+        end if
+      end if
+      !
+      idx_d = entity_maps(d)%count + 1
+      entity_maps(d)%count = idx_d
+      entity_maps(d)%entity_tags(idx_d) = int(etag, int64)
+      entity_maps(d)%phys_tags(idx_d)   = ptag_use
+      entity_maps(d)%nphys(idx_d)       = nphys_use
+      !
+    end do
+  end do
+  !
+  entities_successful = true
+  !
+end subroutine read_gmsh_v41_section_entities
+!
+!###############################################################################
+!
+subroutine read_gmsh_v41_section_nodes(iunit)
+  use geomvar_mod, only : nr
+  use ovar,        only : grid_scaling_factor
+  integer, intent(in) :: iunit
+  integer(int64) :: nblocks, nnodes, mintag, maxtag, ib, nb, k, idx_seq
+  integer(int64), allocatable :: tags_blk(:)
+  integer(int32) :: edim, etag, param
+  real(real64), allocatable :: xyz_blk(:)
+  real(real64) :: xyz_one(3)
+  real(wp) :: miny, maxy, minz, maxz
+  integer :: i, ierr, n, cidx, stride, nn_i32, off
+  character(len=:), allocatable :: line
+  logical(lk) :: eof, can_direct
+  logical(lk), allocatable :: seen_dense(:)
+  real(wp), allocatable :: temp_nodes(:,:)
+  character(len=*), parameter :: pname = "read_gmsh_v41_section_nodes"
+  !
+continue
+  !
+  if (gmsh_is_binary) then
+    call sbuf_sync_unit(gmsh_sbuf, iunit, ierr)
+    call check_gmsh_io(ierr, pname, "sync $Nodes")
+    call read_stream_size_t_scalar(iunit, nblocks, ierr)
+    call check_gmsh_io(ierr, pname, "$Nodes nblocks")
+    call read_stream_size_t_scalar(iunit, nnodes,  ierr)
+    call check_gmsh_io(ierr, pname, "$Nodes nnodes")
+    call read_stream_size_t_scalar(iunit, mintag,  ierr)
+    call check_gmsh_io(ierr, pname, "$Nodes mintag")
+    call read_stream_size_t_scalar(iunit, maxtag,  ierr)
+    call check_gmsh_io(ierr, pname, "$Nodes maxtag")
+  else
+    call sbuf_readline(gmsh_sbuf, iunit, line, eof)
+    if (eof) call check_gmsh_io(-1, pname, "$Nodes header EOF")
+    read (line,*,iostat=ierr) nblocks, nnodes, mintag, maxtag
+    call check_gmsh_io(ierr, pname, "$Nodes header")
+  end if
+  !
+  if (nblocks < 0_int64 .or. nnodes <= 0_int64 .or. nnodes > int(huge(0), int64)) then
+    write (error_message,'(a,i0)') "ERROR: Invalid MSH 4.1 numNodes = ", nnodes
+    call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+  end if
+  nn_i32 = int(nnodes)
+  !
+  ! Choose node tag compaction strategy with int64 overflow guard
+  !
+  node_tag_map%count   = nn_i32
+  node_tag_map%min_tag = mintag
+  node_tag_map%max_tag = maxtag
+  !
+  can_direct = fals
+  if (mintag >= 1_int64 .and. maxtag >= mintag) then
+    if ((maxtag - mintag) < GMSH_DIRECT_TAG_MAP_MAX) can_direct = true
+  end if
+  !
+  if (mintag == 1_int64 .and. maxtag == nnodes) then
+    node_tag_map%mode = 0 ! dense fast path
+    allocate (seen_dense(1:nn_i32), source=fals, stat=ierr, errmsg=error_message)
+    call alloc_error(pname,"seen_dense",1,__LINE__,__FILE__,ierr,error_message)
+  else if (can_direct) then
+    node_tag_map%mode = 1 ! direct lookup array
+    allocate (node_tag_map%direct(1:int(maxtag - mintag + 1_int64)), source=0, &
+              stat=ierr, errmsg=error_message)
+    call alloc_error(pname,"node_tag_map%direct",1,__LINE__,__FILE__,ierr,error_message)
+  else
+    node_tag_map%mode = 2 ! sorted key-value binary search fallback
+    allocate (node_tag_map%keys(1:nn_i32), source=0_int64, &
+              stat=ierr, errmsg=error_message)
+    call alloc_error(pname,"node_tag_map%keys",1,__LINE__,__FILE__,ierr,error_message)
+    allocate (node_tag_map%vals(1:nn_i32), source=0, &
+              stat=ierr, errmsg=error_message)
+    call alloc_error(pname,"node_tag_map%vals",1,__LINE__,__FILE__,ierr,error_message)
+  end if
+  !
+  allocate (temp_nodes(1:3, 1:nn_i32), source=zero, &
+            stat=ierr, errmsg=error_message)
+  call alloc_error(pname,"temp_nodes",1,__LINE__,__FILE__,ierr,error_message)
+  !
+  idx_seq = 0_int64
+  do ib = 1_int64, nblocks
+    if (gmsh_is_binary) then
+      call read_stream_int32_scalar(iunit, edim,  ierr)
+      call check_gmsh_io(ierr, pname, "$Nodes block edim")
+      call read_stream_int32_scalar(iunit, etag,  ierr)
+      call check_gmsh_io(ierr, pname, "$Nodes block etag")
+      call read_stream_int32_scalar(iunit, param, ierr)
+      call check_gmsh_io(ierr, pname, "$Nodes block param")
+      call read_stream_size_t_scalar(iunit, nb,   ierr)
+      call check_gmsh_io(ierr, pname, "$Nodes block nb")
+      if (edim < 0_int32 .or. edim > 3_int32 .or. nb < 0_int64) then
+        call check_gmsh_io(-1, pname, "$Nodes invalid block header")
+      end if
+      if (nb == 0_int64) cycle
+      !
+      ! In MSH 4.1 binary, parametric==1 interleaves (x,y,z, u [,v [,w]]) per node
+      !
+      stride = 3
+      if (param == 1_int32 .and. edim > 0_int32) stride = 3 + int(edim)
+      if (nb > int(huge(0), int64) / int(stride, int64)) then
+        call check_gmsh_io(-1, pname, "$Nodes block stride*nb overflow")
+      end if
+      allocate (tags_blk(int(nb)), stat=ierr, errmsg=error_message)
+      call alloc_error(pname,"tags_blk",1,__LINE__,__FILE__,ierr,error_message)
+      allocate (xyz_blk(stride*int(nb)), stat=ierr, errmsg=error_message)
+      call alloc_error(pname,"xyz_blk",1,__LINE__,__FILE__,ierr,error_message)
+      call read_stream_size_t_array(iunit, tags_blk, int(nb), ierr)
+      call check_gmsh_io(ierr, pname, "$Nodes block tags")
+      call read_stream_real64_array(iunit, xyz_blk, stride*int(nb), ierr)
+      call check_gmsh_io(ierr, pname, "$Nodes block coords")
+      do k = 1_int64, nb
+        idx_seq = idx_seq + 1_int64
+        if (idx_seq > nnodes) then
+          write (error_message,'(a)') "ERROR: $Nodes block count exceeds header numNodes."
+          call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+        end if
+        if (tags_blk(k) <= 0_int64) then
+          write (error_message,'(a,i0)') "ERROR: Non-positive node tag in MSH 4.1 $Nodes: ", tags_blk(k)
+          call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+        end if
+        if (node_tag_map%mode == 0) then
+          if (tags_blk(k) > nnodes) then
+            write (error_message,'(a,i0)') "ERROR: Node tag out of dense [1..numNodes] range: ", tags_blk(k)
+            call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+          end if
+          cidx = int(tags_blk(k))
+          if (seen_dense(cidx)) then
+            write (error_message,'(a,i0)') "ERROR: Duplicate node tag in MSH 4.1 $Nodes: ", tags_blk(k)
+            call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+          end if
+          seen_dense(cidx) = true
+        else if (node_tag_map%mode == 1) then
+          if (tags_blk(k) < mintag .or. tags_blk(k) > maxtag) then
+            write (error_message,'(a,i0)') "ERROR: Node tag outside header [minNodeTag..maxNodeTag]: ", tags_blk(k)
+            call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+          end if
+          off = int(tags_blk(k) - mintag + 1_int64)
+          if (node_tag_map%direct(off) /= 0) then
+            write (error_message,'(a,i0)') "ERROR: Duplicate node tag in MSH 4.1 $Nodes: ", tags_blk(k)
+            call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+          end if
+          cidx = int(idx_seq)
+          node_tag_map%direct(off) = cidx
+        else
+          cidx = int(idx_seq)
+          node_tag_map%keys(cidx) = tags_blk(k)
+          node_tag_map%vals(cidx) = cidx
+        end if
+        temp_nodes(1:3, cidx) = real(xyz_blk(stride*(int(k)-1)+1 : stride*(int(k)-1)+3), wp)
+      end do
+      deallocate (tags_blk, xyz_blk, stat=ierr, errmsg=error_message)
+      call alloc_error(pname,"tags_blk/xyz_blk",2,__LINE__,__FILE__,ierr,error_message)
+    else
+      call sbuf_readline(gmsh_sbuf, iunit, line, eof)
+      if (eof) call check_gmsh_io(-1, pname, "$Nodes block header EOF")
+      read (line,*,iostat=ierr) edim, etag, param, nb
+      call check_gmsh_io(ierr, pname, "$Nodes block header")
+      if (edim < 0_int32 .or. edim > 3_int32 .or. nb < 0_int64) then
+        call check_gmsh_io(-1, pname, "$Nodes invalid block header")
+      end if
+      if (nb == 0_int64) cycle
+      if (nb > int(huge(0), int64)) call check_gmsh_io(-1, pname, "$Nodes block nb overflow")
+      allocate (tags_blk(int(nb)), stat=ierr, errmsg=error_message)
+      call alloc_error(pname,"tags_blk",1,__LINE__,__FILE__,ierr,error_message)
+      do k = 1_int64, nb
+        call sbuf_readline(gmsh_sbuf, iunit, line, eof)
+        if (eof) call check_gmsh_io(-1, pname, "$Nodes tag EOF")
+        read (line,*,iostat=ierr) tags_blk(k)
+        call check_gmsh_io(ierr, pname, "$Nodes tag")
+      end do
+      do k = 1_int64, nb
+        call sbuf_readline(gmsh_sbuf, iunit, line, eof)
+        if (eof) call check_gmsh_io(-1, pname, "$Nodes coords EOF")
+        read (line,*,iostat=ierr) xyz_one(1:3)
+        call check_gmsh_io(ierr, pname, "$Nodes coords")
+        idx_seq = idx_seq + 1_int64
+        if (idx_seq > nnodes) then
+          write (error_message,'(a)') "ERROR: $Nodes block count exceeds header numNodes."
+          call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+        end if
+        if (tags_blk(k) <= 0_int64) then
+          write (error_message,'(a,i0)') "ERROR: Non-positive node tag in MSH 4.1 $Nodes: ", tags_blk(k)
+          call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+        end if
+        if (node_tag_map%mode == 0) then
+          if (tags_blk(k) > nnodes) then
+            write (error_message,'(a,i0)') "ERROR: Node tag out of dense [1..numNodes] range: ", tags_blk(k)
+            call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+          end if
+          cidx = int(tags_blk(k))
+          if (seen_dense(cidx)) then
+            write (error_message,'(a,i0)') "ERROR: Duplicate node tag in MSH 4.1 $Nodes: ", tags_blk(k)
+            call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+          end if
+          seen_dense(cidx) = true
+        else if (node_tag_map%mode == 1) then
+          if (tags_blk(k) < mintag .or. tags_blk(k) > maxtag) then
+            write (error_message,'(a,i0)') "ERROR: Node tag outside header [minNodeTag..maxNodeTag]: ", tags_blk(k)
+            call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+          end if
+          off = int(tags_blk(k) - mintag + 1_int64)
+          if (node_tag_map%direct(off) /= 0) then
+            write (error_message,'(a,i0)') "ERROR: Duplicate node tag in MSH 4.1 $Nodes: ", tags_blk(k)
+            call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+          end if
+          cidx = int(idx_seq)
+          node_tag_map%direct(off) = cidx
+        else
+          cidx = int(idx_seq)
+          node_tag_map%keys(cidx) = tags_blk(k)
+          node_tag_map%vals(cidx) = cidx
+        end if
+        temp_nodes(1:3, cidx) = real(xyz_one(1:3), wp)
+      end do
+      deallocate (tags_blk, stat=ierr, errmsg=error_message)
+      call alloc_error(pname,"tags_blk",2,__LINE__,__FILE__,ierr,error_message)
+    end if
+  end do
+  !
+  if (allocated(seen_dense)) then
+    if (any(.not. seen_dense)) then
+      write (error_message,'(a)') "ERROR: Missing node tag(s) in dense MSH 4.1 $Nodes section."
+      call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+    end if
+    deallocate (seen_dense, stat=ierr, errmsg=error_message)
+    call alloc_error(pname,"seen_dense",2,__LINE__,__FILE__,ierr,error_message)
+  end if
+  !
+  if (idx_seq /= nnodes) then
+    write (error_message,'(a,i0,a,i0)') &
+      "ERROR: $Nodes read ", idx_seq, " nodes, expected header numNodes = ", nnodes
+    call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+  end if
+  !
+  if (node_tag_map%mode == 2 .and. node_tag_map%count > 1) then
+    call qsort_i64_i32(node_tag_map%keys, node_tag_map%vals, &
+                       1, node_tag_map%count)
+    do n = 2,node_tag_map%count
+      if (node_tag_map%keys(n) == node_tag_map%keys(n-1)) then
+        write (error_message,'(a,i0)') &
+          "ERROR: Duplicate node tag in MSH 4.1 $Nodes: ", node_tag_map%keys(n)
+        call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+      end if
+    end do
+  end if
+  !
+  ! Determine spatial dimension nr (matches cgns_mod.f90: never downgrade a 3D
+  ! mesh with volume entities due to thin z-extent before grid_scaling_factor).
+  !
+  minz = minval(temp_nodes(3,:))
+  maxz = maxval(temp_nodes(3,:))
+  miny = minval(temp_nodes(2,:))
+  maxy = maxval(temp_nodes(2,:))
+  !
+  if (gmsh_nvol_entities > 0_int64) then
+    nr = 3
+  else if (abs(maxz - minz) <= eps6) then
+    if (abs(maxy - miny) <= eps6) then
+      write (error_message,'(a)') &
+        "ERROR: 1D MSH 4.1 meshes (nr=1) are not supported by GFR."
+      call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+    end if
+    nr = 2
+  else
+    write (error_message,'(a)') &
+      "ERROR: MSH 4.1 mesh has 0 volume entities but non-constant z coordinates; 2D meshes must lie in the x-y plane."
+    call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+  end if
+  !
+  if (.not. allocated(grid)) then
+    allocate (grid, stat=ierr, errmsg=error_message)
+    call alloc_error(pname,"grid",1,__LINE__,__FILE__,ierr,error_message)
+  end if
+  !
+  allocate (grid%xyz(1:nr, 1:nn_i32), source=temp_nodes(1:nr, 1:nn_i32), &
+            stat=ierr, errmsg=error_message)
+  call alloc_error(pname,"grid%xyz",1,__LINE__,__FILE__,ierr,error_message)
+  !
+  deallocate (temp_nodes, stat=ierr, errmsg=error_message)
+  call alloc_error(pname,"temp_nodes",2,__LINE__,__FILE__,ierr,error_message)
+  !
+  ! Write extents before scaling (CGNS parity)
+  !
+  call log_gmsh_grid_extents()
+  !
+  do n = 1,size(grid%xyz,dim=2)
+    do i = 1,size(grid%xyz,dim=1)
+      grid%xyz(i,n) = grid_scaling_factor * grid%xyz(i,n)
+    end do
+  end do
+  !
+  nodes_successful = true
+  !
+end subroutine read_gmsh_v41_section_nodes
+!
+!###############################################################################
+!
+subroutine read_gmsh_v41_section_elements(iunit, pos_elem_start)
+  use geomvar_mod, only : nr
+  integer,        intent(in) :: iunit
+  integer(int64), intent(in) :: pos_elem_start
+  integer(int64) :: nblocks, nelems, mintag, maxtag, ib, nb, k
+  integer(int64) :: n_kept, rec_bytes
+  integer(int64), allocatable :: row_buf(:)
+  integer(int32) :: edim, etag, etype
+  integer :: ierr, npts_e, nods, ptag, nphys_e, cur, j, cidx
+  type(prop_t) :: prop
+  character(len=:), allocatable :: line
+  logical(lk) :: eof, ent_found, phys_declared
+  character(len=*), parameter :: pname = "read_gmsh_v41_section_elements"
+  !
+continue
+  !
+  ! Pass 1: count kept elements (dim == nr and dim == nr-1) and enforce
+  ! physical-tag & element-type rules only on entities that actually have elements.
+  !
+  n_kept = 0_int64
+  if (gmsh_is_binary) then
+    call sbuf_sync_unit(gmsh_sbuf, iunit, ierr)
+    call check_gmsh_io(ierr, pname, "sync $Elements pass 1")
+    call read_stream_size_t_scalar(iunit, nblocks, ierr)
+    call check_gmsh_io(ierr, pname, "$Elements nblocks")
+    call read_stream_size_t_scalar(iunit, nelems,  ierr)
+    call check_gmsh_io(ierr, pname, "$Elements nelems")
+    call read_stream_size_t_scalar(iunit, mintag,  ierr)
+    call check_gmsh_io(ierr, pname, "$Elements mintag")
+    call read_stream_size_t_scalar(iunit, maxtag,  ierr)
+    call check_gmsh_io(ierr, pname, "$Elements maxtag")
+  else
+    call sbuf_readline(gmsh_sbuf, iunit, line, eof)
+    if (eof) call check_gmsh_io(-1, pname, "$Elements header EOF")
+    read (line,*,iostat=ierr) nblocks, nelems, mintag, maxtag
+    call check_gmsh_io(ierr, pname, "$Elements header")
+  end if
+  if (nblocks < 0_int64) call check_gmsh_io(-1, pname, "$Elements negative nblocks")
+  !
+  do ib = 1_int64, nblocks
+    if (gmsh_is_binary) then
+      call read_stream_int32_scalar(iunit, edim,  ierr)
+      call check_gmsh_io(ierr, pname, "$Elements block edim")
+      call read_stream_int32_scalar(iunit, etag,  ierr)
+      call check_gmsh_io(ierr, pname, "$Elements block etag")
+      call read_stream_int32_scalar(iunit, etype, ierr)
+      call check_gmsh_io(ierr, pname, "$Elements block etype")
+      call read_stream_size_t_scalar(iunit, nb,   ierr)
+      call check_gmsh_io(ierr, pname, "$Elements block nb")
+    else
+      call sbuf_readline(gmsh_sbuf, iunit, line, eof)
+      if (eof) call check_gmsh_io(-1, pname, "$Elements block header EOF")
+      read (line,*,iostat=ierr) edim, etag, etype, nb
+      call check_gmsh_io(ierr, pname, "$Elements block header")
+    end if
+    if (nb < 0_int64) call check_gmsh_io(-1, pname, "$Elements negative nb")
+    !
+    prop = element_properties(int(etype))
+    if (prop%npts < 0 .or. prop%geom == Geom_Unknown) then
+      write (error_message,1) etype
+      call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+    end if
+    !
+    if (nb > 0_int64 .and. (edim == nr .or. edim == nr - 1)) then
+      nods = geom_nodes(prop%geom)
+      ! Reject 0th-order elements (npts=1 < nods), serendipity elements, and
+      ! unimplemented high-order permutation tables (prop%warning == true)
+      if (prop%order <= 0 .or. prop%npts < nods) then
+        write (error_message,8) prop%order, etype
+        call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+      end if
+      if (prop%family /= Complete) then
+        write (error_message,2) etype
+        call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+      end if
+      if (prop%warning) then
+        write (error_message,9) etype, prop%order
+        call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+      end if
+      if (geom_dimen(prop%geom) /= int(edim)) then
+        write (error_message,10) etype, geom_dimen(prop%geom), edim
+        call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+      end if
+      call lookup_entity_info(int(edim), int(etag, int64), ptag, nphys_e, ent_found)
+      if (.not. ent_found) then
+        write (error_message,11) edim, etag
+        call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+      end if
+      if (edim == nr - 1) then
+        if (nphys_e == 0) then
+          write (error_message,5) edim, etag
+          call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+        else if (nphys_e > 1) then
+          write (error_message,6) edim, etag, nphys_e
+          call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+        end if
+      else if (edim == nr) then
+        if (nphys_e > 1) then
+          write (error_message,7) edim, etag, nphys_e
+          call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+        else if (nphys_e == 0) then
+          need_default_interior = true
+        end if
+      end if
+      if (nphys_e == 1) then
+        phys_declared = any(phys_grps(:)%phys_dim == int(edim) .and. &
+                            phys_grps(:)%phys_id  == ptag)
+        if (.not. phys_declared) then
+          write (error_message,12) etag, edim, ptag
+          call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+        end if
+      end if
+      n_kept = n_kept + nb
+    end if
+    !
+    if (gmsh_is_binary) then
+      rec_bytes = int(1 + prop%npts, int64) * int(gmsh_data_size, int64)
+      call stream_skip_bytes(iunit, nb * rec_bytes, ierr)
+      call check_gmsh_io(ierr, pname, "$Elements pass 1 skip")
+    else
+      do k = 1_int64, nb
+        call sbuf_readline(gmsh_sbuf, iunit, line, eof)
+        if (eof) call check_gmsh_io(-1, pname, "$Elements pass 1 line EOF")
+      end do
+    end if
+  end do
+  !
+  if (n_kept <= 0_int64 .or. n_kept > int(huge(0), int64)) then
+    write (error_message,'(a,i0)') &
+      "ERROR: MSH 4.1 $Elements yielded invalid kept element count = ", n_kept
+    call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+  end if
+  !
+  ! Synthesize default INTERIOR group only if an active volume block had 0 tags
+  !
+  if (need_default_interior) then
+    call append_default_interior_phys_grp(pname)
+  end if
+  !
+  ! Allocate grid%elem to exact kept count
+  !
+  allocate (grid%elem(1:int(n_kept)), stat=ierr, errmsg=error_message)
+  call alloc_error(pname,"grid%elem",1,__LINE__,__FILE__,ierr,error_message)
+  !
+  ! Pass 2: rewind to $Elements start and populate grid%elem
+  !
+  call sbuf_seek(gmsh_sbuf, iunit, pos_elem_start, ierr)
+  call check_gmsh_io(ierr, pname, "seek $Elements pass 2")
+  if (gmsh_is_binary) then
+    call read_stream_size_t_scalar(iunit, nblocks, ierr)
+    call check_gmsh_io(ierr, pname, "$Elements pass 2 nblocks")
+    call read_stream_size_t_scalar(iunit, nelems,  ierr)
+    call check_gmsh_io(ierr, pname, "$Elements pass 2 nelems")
+    call read_stream_size_t_scalar(iunit, mintag,  ierr)
+    call check_gmsh_io(ierr, pname, "$Elements pass 2 mintag")
+    call read_stream_size_t_scalar(iunit, maxtag,  ierr)
+    call check_gmsh_io(ierr, pname, "$Elements pass 2 maxtag")
+  else
+    call sbuf_readline(gmsh_sbuf, iunit, line, eof)
+    if (eof) call check_gmsh_io(-1, pname, "$Elements pass 2 header EOF")
+    read (line,*,iostat=ierr) nblocks, nelems, mintag, maxtag
+    call check_gmsh_io(ierr, pname, "$Elements pass 2 header")
+  end if
+  !
+  cur = 0
+  do ib = 1_int64, nblocks
+    if (gmsh_is_binary) then
+      call read_stream_int32_scalar(iunit, edim,  ierr)
+      call check_gmsh_io(ierr, pname, "$Elements pass 2 edim")
+      call read_stream_int32_scalar(iunit, etag,  ierr)
+      call check_gmsh_io(ierr, pname, "$Elements pass 2 etag")
+      call read_stream_int32_scalar(iunit, etype, ierr)
+      call check_gmsh_io(ierr, pname, "$Elements pass 2 etype")
+      call read_stream_size_t_scalar(iunit, nb,   ierr)
+      call check_gmsh_io(ierr, pname, "$Elements pass 2 nb")
+    else
+      call sbuf_readline(gmsh_sbuf, iunit, line, eof)
+      if (eof) call check_gmsh_io(-1, pname, "$Elements pass 2 block header EOF")
+      read (line,*,iostat=ierr) edim, etag, etype, nb
+      call check_gmsh_io(ierr, pname, "$Elements pass 2 block header")
+    end if
+    !
+    prop = element_properties(int(etype))
+    npts_e = prop%npts
+    nods = geom_nodes(prop%geom)
+    !
+    if (nb <= 0_int64 .or. (edim /= nr .and. edim /= nr - 1)) then
+      if (gmsh_is_binary) then
+        rec_bytes = int(1 + npts_e, int64) * int(gmsh_data_size, int64)
+        call stream_skip_bytes(iunit, nb * rec_bytes, ierr)
+        call check_gmsh_io(ierr, pname, "$Elements pass 2 skip")
+      else
+        do k = 1_int64, nb
+          call sbuf_readline(gmsh_sbuf, iunit, line, eof)
+          if (eof) call check_gmsh_io(-1, pname, "$Elements pass 2 skip EOF")
+        end do
+      end if
+      cycle
+    end if
+    !
+    call lookup_entity_info(int(edim), int(etag, int64), ptag, nphys_e, ent_found)
+    if (edim == nr .and. nphys_e == 0) ptag = default_interior_phys_id
+    allocate (row_buf(1 + npts_e), stat=ierr, errmsg=error_message)
+    call alloc_error(pname,"row_buf",1,__LINE__,__FILE__,ierr,error_message)
+    !
+    do k = 1_int64, nb
+      if (gmsh_is_binary) then
+        call read_stream_size_t_array(iunit, row_buf, 1 + npts_e, ierr)
+        call check_gmsh_io(ierr, pname, "$Elements pass 2 binary row")
+      else
+        call sbuf_readline(gmsh_sbuf, iunit, line, eof)
+        if (eof) call check_gmsh_io(-1, pname, "$Elements pass 2 line EOF")
+        read (line,*,iostat=ierr) row_buf(1:1+npts_e)
+        call check_gmsh_io(ierr, pname, "$Elements pass 2 ASCII row")
+      end if
+      !
+      cur = cur + 1
+      grid%elem(cur)%prop = prop
+      allocate (grid%elem(cur)%pts(1:npts_e), source=0, stat=ierr, errmsg=error_message)
+      call alloc_error(pname,"grid%elem%pts",1,__LINE__,__FILE__,ierr,error_message)
+      allocate (grid%elem(cur)%tags(1:1), source=ptag, stat=ierr, errmsg=error_message)
+      call alloc_error(pname,"grid%elem%tags",1,__LINE__,__FILE__,ierr,error_message)
+      allocate (grid%elem(cur)%nodes(1:nods), source=0, stat=ierr, errmsg=error_message)
+      call alloc_error(pname,"grid%elem%nodes",1,__LINE__,__FILE__,ierr,error_message)
+      !
+      do j = 1,npts_e
+        cidx = lookup_node_compact_idx(row_buf(1 + j))
+        if (cidx == 0) then
+          write (error_message,4) row_buf(1 + j), row_buf(1)
+          call stop_gfr(abort,pname,__LINE__,__FILE__,error_message)
+        end if
+        grid%elem(cur)%pts(j) = cidx
+      end do
+      !
+      grid%elem(cur)%nodes(1:nods) = grid%elem(cur)%pts(1:nods)
+      grid%elem(cur) = reorder_gmsh_pts(grid%elem(cur))
+    end do
+    !
+    deallocate (row_buf, stat=ierr, errmsg=error_message)
+    call alloc_error(pname,"row_buf",2,__LINE__,__FILE__,ierr,error_message)
+  end do
+  !
+  elements_successful = true
+  !
+  1  format ("ERROR: Unsupported Gmsh element type ",i0," in MSH 4.1 grid file.")
+  2  format ("ERROR: Incomplete/serendipity element type ",i0, &
+             " is not supported. Regenerate the mesh with Mesh.SecondOrderIncomplete = 0 in Gmsh.")
+  4  format ("ERROR: Element references unknown node tag ",i0," (element tag ",i0,").")
+  5  format ("ERROR: Boundary entity (dim=",i0,", tag=",i0, &
+             ") has 0 physical tags (ensure all exterior boundaries are tagged and export with Mesh.SaveAll = 0).")
+  6  format ("ERROR: Boundary entity (dim=",i0,", tag=",i0,") has ",i0," physical tags (expected exactly 1).")
+  7  format ("ERROR: Volume entity (dim=",i0,", tag=",i0,") has ",i0," physical tags (expected at most 1).")
+  8  format ("ERROR: Unsupported order-",i0," element type ",i0," in MSH 4.1 grid file.")
+  9  format ("ERROR: High-order Gmsh element type ",i0," (order ",i0, &
+             ") has no verified node-permutation table in GFR.")
+  10 format ("ERROR: Element type ",i0," has dimension ",i0," but appears in entityDim=",i0," block.")
+  11 format ("ERROR: Element block references entity (dim=",i0,", tag=",i0,") absent from $Entities.")
+  12 format ("ERROR: Entity tag=",i0," references physical group (dim=",i0,", tag=",i0, &
+             ") which is not declared in $PhysicalNames.")
+  !
+end subroutine read_gmsh_v41_section_elements
+!
+!###############################################################################
+!
+subroutine broadcast_grid_dt_gmsh()
+  !
+  ! Broadcast grid%xyz and grid%elem from glb_root to host-root MPI ranks only
+  ! over host_roots_comm (true CGNS parity with cgns_mod::root_broadcasts_grid_dt).
+  ! NOTE: elem_pack uses a 32-bit integer buffer (~50M+ P2 hex ceiling; future
+  ! optimization if ultra-large meshes are ever needed).
+  !
+  !.. Local Scalars ..
+  integer :: n, n1, n2, ierr, nxyz_d1, nxyz_d2, nelem
+  integer :: npts_e, nods_e, ntags_e, pos
+  integer(int64) :: total_int
+  integer(INT_MPI) :: isz
+  integer, parameter :: chunk_lim = 500000000
+  !
+  !.. Local Arrays ..
+  integer :: hdr(1:4)
+  !
+  !.. Local Allocatable Arrays ..
+  integer, allocatable :: elem_pack(:)
+  !
+  !.. Local Parameters ..
+  character(len=*), parameter :: pname = "broadcast_grid_dt_gmsh"
+  !
+continue
+  !
+  call debug_timer(entering_procedure,pname)
+  !
+  if (.not. i_am_host_root) then
+    call debug_timer(leaving_procedure,pname)
+    return
+  end if
+  !
+  if (mypnum == glb_root) then
+    nxyz_d1 = size(grid%xyz, dim=1)
+    nxyz_d2 = size(grid%xyz, dim=2)
+    nelem   = size(grid%elem)
+    total_int = 0_int64
+    do n = 1,nelem
+      npts_e  = 0
+      nods_e  = 0
+      ntags_e = 0
+      if (allocated(grid%elem(n)%pts))   npts_e  = size(grid%elem(n)%pts)
+      if (allocated(grid%elem(n)%nodes)) nods_e  = size(grid%elem(n)%nodes)
+      if (allocated(grid%elem(n)%tags))  ntags_e = size(grid%elem(n)%tags)
+      total_int = total_int + 5_int64 + int(npts_e, int64) + &
+                  int(nods_e, int64) + int(ntags_e, int64)
+    end do
+    if (total_int > int(huge(0), int64)) then
+      call stop_gfr(abort,pname,__LINE__,__FILE__, &
+                    "Packed grid%elem exceeds 32-bit MPI broadcast buffer size.")
+    end if
+    hdr = [ nxyz_d1, nxyz_d2, nelem, int(total_int) ]
+  end if
+  !
+  call mpi_bcast(hdr, 4_INT_MPI, mpi_inttyp, glb_root, host_roots_comm, mpierr)
+  nxyz_d1   = hdr(1)
+  nxyz_d2   = hdr(2)
+  nelem     = hdr(3)
+  total_int = int(hdr(4), int64)
+  !
+  if (mypnum /= glb_root) then
+    if (allocated(grid)) then
+      deallocate (grid, stat=ierr, errmsg=error_message)
+      call alloc_error(pname,"grid",2,__LINE__,__FILE__,ierr,error_message)
+    end if
+    allocate (grid, stat=ierr, errmsg=error_message)
+    call alloc_error(pname,"grid",1,__LINE__,__FILE__,ierr,error_message)
+    allocate (grid%xyz(1:nxyz_d1, 1:nxyz_d2), source=zero, &
+              stat=ierr, errmsg=error_message)
+    call alloc_error(pname,"grid%xyz",1,__LINE__,__FILE__,ierr,error_message)
+    allocate (grid%elem(1:nelem), stat=ierr, errmsg=error_message)
+    call alloc_error(pname,"grid%elem",1,__LINE__,__FILE__,ierr,error_message)
+  end if
+  !
+  ! Broadcast grid%xyz over host_roots_comm (chunked if large)
+  !
+  block
+    integer :: j1, j2, cols_per_chunk
+    cols_per_chunk = max(1, (chunk_lim / 2) / max(1, nxyz_d1))
+    j1 = 1
+    do while (j1 <= nxyz_d2)
+      j2 = j1 + min(nxyz_d2 - j1, cols_per_chunk - 1)
+      isz = int(nxyz_d1 * (j2 - j1 + 1), kind=INT_MPI)
+      call mpi_bcast(grid%xyz(1, j1), isz, mpi_flttyp, glb_root, host_roots_comm, mpierr)
+      if (j2 == nxyz_d2) exit
+      j1 = j2 + 1
+    end do
+  end block
+  !
+  allocate (elem_pack(1:max(1, int(total_int))), stat=ierr, errmsg=error_message)
+  call alloc_error(pname,"elem_pack",1,__LINE__,__FILE__,ierr,error_message)
+  !
+  if (mypnum == glb_root) then
+    pos = 0
+    do n = 1,nelem
+      npts_e  = 0
+      nods_e  = 0
+      ntags_e = 0
+      if (allocated(grid%elem(n)%pts))   npts_e  = size(grid%elem(n)%pts)
+      if (allocated(grid%elem(n)%nodes)) nods_e  = size(grid%elem(n)%nodes)
+      if (allocated(grid%elem(n)%tags))  ntags_e = size(grid%elem(n)%tags)
+      elem_pack(pos+1) = grid%elem(n)%prop%elem_type
+      elem_pack(pos+2) = grid%elem(n)%host_cell
+      elem_pack(pos+3) = npts_e
+      elem_pack(pos+4) = nods_e
+      elem_pack(pos+5) = ntags_e
+      pos = pos + 5
+      if (npts_e > 0) then
+        elem_pack(pos+1:pos+npts_e) = grid%elem(n)%pts(1:npts_e)
+        pos = pos + npts_e
+      end if
+      if (nods_e > 0) then
+        elem_pack(pos+1:pos+nods_e) = grid%elem(n)%nodes(1:nods_e)
+        pos = pos + nods_e
+      end if
+      if (ntags_e > 0) then
+        elem_pack(pos+1:pos+ntags_e) = grid%elem(n)%tags(1:ntags_e)
+        pos = pos + ntags_e
+      end if
+    end do
+  end if
+  !
+  n1 = 1
+  do while (n1 <= int(total_int))
+    n2 = n1 + min(int(total_int) - n1, chunk_lim - 1)
+    isz = int(n2 - n1 + 1, kind=INT_MPI)
+    call mpi_bcast(elem_pack(n1), isz, mpi_inttyp, glb_root, host_roots_comm, mpierr)
+    if (n2 == int(total_int)) exit
+    n1 = n2 + 1
+  end do
+  !
+  if (mypnum /= glb_root) then
+    pos = 0
+    do n = 1,nelem
+      grid%elem(n)%prop      = element_properties(elem_pack(pos+1))
+      grid%elem(n)%host_cell = elem_pack(pos+2)
+      npts_e                 = elem_pack(pos+3)
+      nods_e                 = elem_pack(pos+4)
+      ntags_e                = elem_pack(pos+5)
+      pos = pos + 5
+      if (npts_e > 0) then
+        allocate (grid%elem(n)%pts(1:npts_e), stat=ierr, errmsg=error_message)
+        call alloc_error(pname,"grid%elem%pts",1,__LINE__,__FILE__,ierr,error_message)
+        grid%elem(n)%pts(1:npts_e) = elem_pack(pos+1:pos+npts_e)
+        pos = pos + npts_e
+      end if
+      if (nods_e > 0) then
+        allocate (grid%elem(n)%nodes(1:nods_e), stat=ierr, errmsg=error_message)
+        call alloc_error(pname,"grid%elem%nodes",1,__LINE__,__FILE__,ierr,error_message)
+        grid%elem(n)%nodes(1:nods_e) = elem_pack(pos+1:pos+nods_e)
+        pos = pos + nods_e
+      end if
+      if (ntags_e > 0) then
+        allocate (grid%elem(n)%tags(1:ntags_e), stat=ierr, errmsg=error_message)
+        call alloc_error(pname,"grid%elem%tags",1,__LINE__,__FILE__,ierr,error_message)
+        grid%elem(n)%tags(1:ntags_e) = elem_pack(pos+1:pos+ntags_e)
+        pos = pos + ntags_e
+      end if
+    end do
+  end if
+  !
+  deallocate (elem_pack, stat=ierr, errmsg=error_message)
+  call alloc_error(pname,"elem_pack",2,__LINE__,__FILE__,ierr,error_message)
+  !
+  call debug_timer(leaving_procedure,pname)
+  !
+end subroutine broadcast_grid_dt_gmsh
+!
+!###############################################################################
+!
+subroutine broadcast_solver_geom_arrays_gmsh()
+  !
+  ! Broadcast unpartitioned solver geometry arrays from glb_root to all ranks
+  ! (mirrors cgns_mod.f90::broadcast_solver_geom_arrays for 100% CGNS parity)
+  !
+  !.. Use Statements ..
+  use order_mod,   only : n_order
+  use geomvar_mod, only : nr,ncell,nnode,nfbnd,nbfai,bface
+  use geomvar_mod, only : nodes_of_cell_ptr,nodes_of_cell
+  use geomvar_mod, only : cell_geom,cell_order,xyz_nodes
+  use ovar,        only : bc_names
+  !
+  !.. Local Scalars ..
+  integer :: n, nocsz, nbcnm, ierr
+  integer(INT_MPI) :: isz
+  !
+  !.. Local Arrays ..
+  integer :: grid_size(1:6)
+  !
+  !.. Local Parameters ..
+  character(len=*), parameter :: pname = "broadcast_solver_geom_arrays_gmsh"
+  !
+continue
+  !
+  call debug_timer(entering_procedure,pname)
+  !
+  if (mypnum == glb_root) then
+    grid_size = [ nr, nnode, ncell, nfbnd, size(nodes_of_cell), size(bc_names) ]
+  end if
+  !
+  call mpi_bcast(grid_size, 6_INT_MPI, mpi_inttyp, glb_root, MPI_COMM_WORLD, mpierr)
+  !
+  nr    = grid_size(1)
+  nnode = grid_size(2)
+  ncell = grid_size(3)
+  nfbnd = grid_size(4)
+  nocsz = grid_size(5)
+  nbcnm = grid_size(6)
+  !
+  if (mypnum /= glb_root) then
+    allocate (bface(1:nbfai, 1:nfbnd), source=0, stat=ierr, errmsg=error_message)
+    call alloc_error(pname,"bface",1,__LINE__,__FILE__,ierr,error_message)
+    allocate (nodes_of_cell_ptr(1:ncell+1), source=0, stat=ierr, errmsg=error_message)
+    call alloc_error(pname,"nodes_of_cell_ptr",1,__LINE__,__FILE__,ierr,error_message)
+    allocate (nodes_of_cell(1:nocsz), source=0, stat=ierr, errmsg=error_message)
+    call alloc_error(pname,"nodes_of_cell",1,__LINE__,__FILE__,ierr,error_message)
+    allocate (xyz_nodes(1:nr, 1:nnode), source=zero, stat=ierr, errmsg=error_message)
+    call alloc_error(pname,"xyz_nodes",1,__LINE__,__FILE__,ierr,error_message)
+    allocate (cell_geom(1:ncell), source=0, stat=ierr, errmsg=error_message)
+    call alloc_error(pname,"cell_geom",1,__LINE__,__FILE__,ierr,error_message)
+    allocate (cell_order(1:ncell), source=n_order, stat=ierr, errmsg=error_message)
+    call alloc_error(pname,"cell_order",1,__LINE__,__FILE__,ierr,error_message)
+    allocate (bc_names(1:nbcnm), stat=ierr, errmsg=error_message)
+    call alloc_error(pname,"bc_names",1,__LINE__,__FILE__,ierr,error_message)
+  end if
+  !
+  if (nfbnd > 0) then
+    isz = int(nbfai * nfbnd, kind=INT_MPI)
+    call mpi_bcast(bface, isz, mpi_inttyp, glb_root, MPI_COMM_WORLD, mpierr)
+  end if
+  !
+  isz = int(ncell + 1, kind=INT_MPI)
+  call mpi_bcast(nodes_of_cell_ptr, isz, mpi_inttyp, glb_root, MPI_COMM_WORLD, mpierr)
+  !
+  if (nocsz > 0) then
+    isz = int(nocsz, kind=INT_MPI)
+    call mpi_bcast(nodes_of_cell, isz, mpi_inttyp, glb_root, MPI_COMM_WORLD, mpierr)
+  end if
+  !
+  if (nnode > 0) then
+    isz = int(nr * nnode, kind=INT_MPI)
+    call mpi_bcast(xyz_nodes, isz, mpi_flttyp, glb_root, MPI_COMM_WORLD, mpierr)
+  end if
+  !
+  if (ncell > 0) then
+    isz = int(ncell, kind=INT_MPI)
+    call mpi_bcast(cell_geom, isz, mpi_inttyp, glb_root, MPI_COMM_WORLD, mpierr)
+  end if
+  !
+  do n = 1,nbcnm
+    isz = len(bc_names(n), kind=INT_MPI)
+    call mpi_bcast(bc_names(n), isz, MPI_CHARACTER, glb_root, MPI_COMM_WORLD, mpierr)
+  end do
+  !
+  call debug_timer(leaving_procedure,pname)
+  !
+end subroutine broadcast_solver_geom_arrays_gmsh
 !
 !###############################################################################
 !

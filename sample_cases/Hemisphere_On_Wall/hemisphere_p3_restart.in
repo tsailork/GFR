@@ -1,0 +1,74 @@
+&nml_version
+  Namelist_Version                  =  2
+/
+&nml_grid
+  Grid_Scaling_Factor               =  1.0
+  Grid_Format                       =  2
+  Grid_File                         =  '../grid_files/hemisphere_wall.Q2.msh'
+/
+&nml_reference
+  Mach                              =  0.25
+  Reynolds                          =  400.0
+  Gamma                             =  1.4
+  Temperature                       =  300.0
+  Pressure                          =  101325.0
+  AoA_Alpha                         =  0.0
+  Prandtl                           =  0.72
+/
+&nml_physics
+  Governing_Equations               =  2
+/
+&nml_initialization
+  Initialization                    =  1
+  Load_Restart_File                 =  T
+  Restart_File                      =  'Restart_files/out.current.rst'
+  Reset_Time_and_Iter               =  F
+/
+&nml_timestep
+  Runge_Kutta_Scheme                =  3
+  Num_Timesteps                     =  500000
+  Final_Time                        =  0.18432
+  Timestep_Type                     =  1
+  CFL                               =  4.0
+  CFL_Ramping_Beg                   =  2.0
+  CFL_Ramping_End                   =  4.0
+  CFL_Ramping_Iterations            =  50
+/
+&nml_numerics
+  All_Orders                        =  3
+  All_Points                        =  1
+/
+&nml_limiter
+  Positivity%Option                 =  1
+  Entropy_Limiter%Option            =  2
+  Entropy_Limiter%Jump_Gating       =  T
+  Entropy_Limiter%Jump_Tol          =  0.10
+  Entropy_Limiter%Check_Faces       =  T
+  Entropy_Limiter%Check_Nodes       =  T
+/
+&nml_output
+  Time_Scaling_Factor               =  1.0
+  Display_Interval                  =  100
+  Residual_Interval                 =  100
+  Restart_Interval                  =  1500
+  Output_Frequency                  =  0.00576
+  CGNS_Output_Disabled              =  F
+  Restart_Output_Disabled           =  F
+  Probes_Collection_Interval        =  10
+  Probes_Write_Interval             =  100
+  Point_Probes(1)%XYZ               = -0.75, 0.01, 0.08
+  Point_Probes(2)%XYZ               =  1.00, 0.01, 0.35
+  Point_Probes(3)%XYZ               =  2.00, 0.01, 0.45
+  Point_Probes(4)%XYZ               =  3.50, 0.01, 0.50
+  Point_Probes(5)%XYZ               =  2.00, 0.40, 0.35
+  Point_Probes(6)%XYZ               =  5.00, 0.01, 0.55
+/
+&nml_output_variables
+  Vorticity                         =  T
+  Qcriterion                        =  T
+  Temperature                       =  T
+  Marker_Variables                  =  T
+/
+&nml_debug
+  Output_Limiter_Statistics         =  T
+/

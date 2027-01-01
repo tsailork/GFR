@@ -52,9 +52,11 @@ continue
   !
   ! Remove the substring "BC" from the beginning of the string
   !
-  if (text(1:2) == "BC") then
-    text = text(3:len_trim(text))
-    ne = len_trim(text)
+  if (ne >= 2) then
+    if (text(1:2) == "BC") then
+      text = text(3:len_trim(text))
+      ne = len_trim(text)
+    end if
   end if
   !
   ! Change the substring "SUPERSONIC" TO "SUP" if it exists
@@ -127,9 +129,9 @@ continue
       return_value = bc_slip_wall
     case ("EWALL","EULER","EULERWALL")
       return_value = bc_euler_wall
-    case ("AWALL","ADIABATIC","WALLVISCOUSHEATFLUX")
+    case ("AWALL","ADIABATIC","ADIABATICWALL","WALLVISCOUSHEATFLUX")
       return_value = bc_adiabatic_wall
-    case ("IWALL","ISOTHERMAL","WALLVISCOUSISOTHERMAL")
+    case ("IWALL","ISOTHERMAL","ISOTHERMALWALL","WALLVISCOUSISOTHERMAL")
       return_value = bc_isothermal_wall
       !
     case ("SYMM","SYMMETRY","SYMMETRYPLANE")

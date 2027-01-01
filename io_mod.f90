@@ -2798,7 +2798,7 @@ continue
     end if
   end if
   !
-  if (correct_cgns_grid_points) then
+  if (correct_cgns_grid_points .and. grid_format == CGNS_Format) then
     call check_ho_points_are_equal_distance
   end if
   !
@@ -3670,6 +3670,20 @@ continue
       end if
       !
     end do bc_input_loop
+    !
+    ! Abort cleanly if a boundary group was not recognized by
+    ! bc_string_to_integer and was not overridden via BC_Input(:)%Set_BC_Value.
+    ! Leaving bc_unknown in bface(1,:) causes reorder_boundary_faces to skip
+    ! the group and corrupt face indexing.
+    !
+    if (bface(1,nf) == bc_unknown .or. bface(1,nf) == bc_unsupported) then
+      write (error_message,'(a,a,a)') &
+        "Unrecognized or unsupported boundary condition for group '", &
+        trim(bcnam), &
+        "'. Rename the mesh boundary group to a valid GFR BC name or " // &
+        "set BC_Input(:)%Set_BC_Value in the input file."
+      call stop_gfr(stop_mpi,pname,__LINE__,__FILE__,error_message)
+    end if
     !
   end do bface_loop
   !

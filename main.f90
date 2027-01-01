@@ -189,6 +189,8 @@ program GFR_main
 !-DEBUG_END:
   !
   use cgns_mod, only : root_broadcasts_grid_dt
+  use gmsh_mod, only : broadcast_grid_dt_gmsh
+  use ovar,     only : grid_format
   !
   use periodic_mod, only : check_periodic_list_indices
   !
@@ -373,7 +375,11 @@ continue
     call check_for_bad_number(__LINE__)
     !
     if (input_mode == 2) then
-      call root_broadcasts_grid_dt
+      if (grid_format == Gmsh_Format) then
+        call broadcast_grid_dt_gmsh
+      else
+        call root_broadcasts_grid_dt
+      end if
     end if
     !
     call output_bface(strng="after.partitioning.",only_glb_root=true)
