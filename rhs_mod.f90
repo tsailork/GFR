@@ -162,14 +162,6 @@ continue
     do n = 1,n_solpts
       neg_inv_jac(n) = -one/jac(n)
     end do
-  else if (size(neg_inv_jac) /= n_solpts) then
-    deallocate ( neg_inv_jac , stat=ierr , errmsg=error_message )
-    call alloc_error(pname,"neg_inv_jac",2,__LINE__,__FILE__,ierr,error_message)
-    allocate ( neg_inv_jac(1:n_solpts) , stat=ierr , errmsg=error_message )
-    call alloc_error(pname,"neg_inv_jac",1,__LINE__,__FILE__,ierr,error_message)
-    do n = 1,n_solpts
-      neg_inv_jac(n) = -one/jac(n)
-    end do
   end if
   !
   if (nr == 3 .and. ncs == 0 .and. .not.force_nd_subroutines) then

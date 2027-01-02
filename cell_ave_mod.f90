@@ -80,14 +80,6 @@ continue
   !
   ! Allocate array for storing the cell averaged solution (reused across RK stages)
   !
-  if (allocated(cell_ave_sol)) then
-    if (size(cell_ave_sol,dim=1) /= ncell .or. size(cell_ave_sol,dim=2) /= nq) then
-      deallocate( cell_ave_sol , stat=ierr , errmsg=error_message )
-      call alloc_error(pname,"cell_ave_sol",2,__LINE__,__FILE__, &
-                       ierr,error_message)
-    end if
-  end if
-  !
   if (.not. allocated(cell_ave_sol)) then
     allocate( cell_ave_sol(1:ncell,1:nq), source=zero, &
               stat=ierr , errmsg=error_message )
@@ -97,14 +89,6 @@ continue
     ! Set values of the geometry coefficients used for cell averaging.
     call set_cell_ave_coef
     !
-  end if
-  !
-  if (allocated(cell_ave_gp)) then
-    if (size(cell_ave_gp,dim=1) /= ncell .or. size(cell_ave_gp,dim=2) /= ng) then
-      deallocate( cell_ave_gp , stat=ierr , errmsg=error_message )
-      call alloc_error(pname,"cell_ave_gp",2,__LINE__,__FILE__, &
-                       ierr,error_message)
-    end if
   end if
   !
   if (.not. allocated(cell_ave_gp)) then
