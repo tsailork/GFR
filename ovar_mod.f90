@@ -425,6 +425,10 @@ module ovar
   integer, public, save :: flux_divergence     = LagrangePolynomial
   integer, public, save :: correction_function = Correction_gDG
   !
+  ! PERSISTENT SOLVER WORKSPACE CONTROL (-1 = auto from node RAM, 0 = off, 1 = on)
+  integer,     public, save :: persistent_workspaces     = -1
+  logical(lk), public, save :: use_persistent_workspaces = fals
+  !
   ! LOCATION OF SOLUTION, FLUX, TRIANGLE, AND TETRAHEDRA POINTS
   integer, public, save :: loc_solution_pts   = Legendre_Gauss
   integer, public, save :: loc_flux_pts       = Legendre_Gauss

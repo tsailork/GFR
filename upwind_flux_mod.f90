@@ -31,7 +31,7 @@ contains
 subroutine upwind_flux_gpu(n1,n2,facenrm,facexyz,face_cv,face_gp,return_value)
   !
   !.. Use Statements ..
-  use ovar, only : invs_flux_method
+  use ovar, only : invs_flux_method,use_persistent_workspaces
   !
   !.. Formal Arguments ..
   integer,     intent(in) :: n1,n2
@@ -46,8 +46,8 @@ subroutine upwind_flux_gpu(n1,n2,facenrm,facexyz,face_cv,face_gp,return_value)
   real(wp) :: mfl,mfr
   !
   !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: lflux(:)
-  real(wp), allocatable :: rflux(:)
+  real(wp), save, allocatable :: lflux(:)
+  real(wp), save, allocatable :: rflux(:)
   !
   !. Local Saved Scalars ..
   integer, save :: idx = -1
@@ -61,8 +61,16 @@ continue
   !
   np = size(face_cv,dim=1)
   !
-  allocate ( lflux(1:np) , source=zero )
-  allocate ( rflux(1:np) , source=zero )
+  if (.not. allocated(lflux)) then
+    allocate ( lflux(1:np) )
+    allocate ( rflux(1:np) )
+  else if (size(lflux) < np) then
+    deallocate ( lflux , rflux )
+    allocate ( lflux(1:np) )
+    allocate ( rflux(1:np) )
+  end if
+  lflux(n1:n2) = zero
+  rflux(n1:n2) = zero
   !$ACC DATA CREATE(lflux,rflux)
   !
   if (invs_flux_method == invs_flux_ROE) then
@@ -109,8 +117,10 @@ continue
   end if
   !
   !$ACC END DATA
-  deallocate ( lflux )
-  deallocate ( rflux )
+  if (.not. use_persistent_workspaces) then
+    deallocate ( lflux )
+    deallocate ( rflux )
+  end if
   !
   call solver_timer(leaving_procedure,pname,idx)
   !

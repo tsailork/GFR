@@ -1117,26 +1117,24 @@ subroutine adjust_temp_gradient_for_tpg_3d(n1,n2,usp,gpsp,dcvdx, &
   real(wp), intent(inout) :: return_value(:,:,:)
   !
   !.. Local Scalars ..
-  integer  :: m,n,np
+  integer  :: ib,ie,k,m,n,nt
   real(wp) :: rho_inv,mass_frac
   real(wp) :: decdx,decdy,decdz,dtdx,dtdy,dtdz
   real(wp) :: val,valx,valy,valz
   real(wp) :: temp,gamm,cp
   real(wp) :: constant_cv,coeff
   !
-  !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: dcpdt(:)
-  real(wp), allocatable :: cpi(:,:)
+  !.. Local Parameters ..
+  integer, parameter :: tile_sz = 128
+  !
+  !.. Local Arrays ..
+  real(wp) :: dcpdt(1:tile_sz)
+  real(wp) :: cpi(1:tile_sz,1:ncs)
+  real(wp) :: cpi_pt(1:ncs)
   !
 continue
   !
-  np = size(usp,dim=1)
-  !
   constant_cv = rgasref_nd / (gam - one)
-  !
-  allocate ( cpi(1:np,1:ncs) )
-  allocate ( dcpdt(1:np) )
-  !$ACC DATA CREATE(cpi,dcpdt)
   !
   ! The location for the temperature gradient currently contains the temperature
   ! gradient based on a constant 'specific heat at constant volume', i.e.,
@@ -1144,98 +1142,76 @@ continue
   ! fractions and temperature so we need to correct the temperature gradient
   ! accordingly.
   !
-  ! Using the product rule:
+  ! Process in L1-resident stack tiles to avoid full-domain heap allocations
+  ! while preserving pure procedure semantics.
   !
-  ! 1. Compute the species mass fraction gradients. Also compute the species
-  !    mass fractions which will be needed to compute d(Cp)/dT.
-  !    NOTE: Temporarily store the species mass fractions in cpi
-  !
-  !$ACC PARALLEL LOOP COLLAPSE(2) PRESENT(usp,cpi,dcvdx,return_value)
-  do m = 1,ncs
-    do n = n1,n2
-      !
-      rho_inv = one/usp(n,nec)
-      !
-      mass_frac = usp(n,m)*rho_inv
-      !
-      cpi(n,m) = mass_frac
-      !
-      decdx = dcvdx(n,1,nec)*rho_inv
-      decdy = dcvdx(n,2,nec)*rho_inv
-      decdz = dcvdx(n,3,nec)*rho_inv
-      !
-      return_value(n,1,m) = rho_inv*dcvdx(n,1,m) - decdx*mass_frac
-      return_value(n,2,m) = rho_inv*dcvdx(n,2,m) - decdy*mass_frac
-      return_value(n,3,m) = rho_inv*dcvdx(n,3,m) - decdz*mass_frac
-      !
-    end do
-  end do
-  !
-  ! 2. Compute the derivative of the mixture Cp w-r-t temperature: d(Cp)/dT.
-  !    NOTE: The species mass fractions are temporarily being stored in cpi.
-  !
-  call compute_mixture_dcpdt(n1,n2,cpi,gpsp(:,ntemp),dcpdt)
-  !
-  ! 3. Compute the species Cp.
-  ! NOTE: cpi currently contains the species mass fractions. These are not
-  !       needed in compute_species_cp, so the species mass fractions in
-  !       cpi will simply be overwritten by the species Cp.
-  !
-  call compute_species_cp(n1,n2,gpsp(:,ntemp),cpi)
-  !
-  ! 4. Compute the temperature gradients of a thermally perfect gas mixture
-  !
-  !$ACC PARALLEL LOOP PRESENT(rspec,cpi,dcpdt,gpsp,return_value)
-  do n = n1,n2
+  do ib = n1,n2,tile_sz
     !
-    ! Compute the leading coefficient for the temperature gradient. For a
-    ! calorically perfect gas, this coefficient is 1/Cv; for a thermally
-    ! perfect gas mixture, this coefficient is:
-    !          1                      1                       gamma
-    !  ----------------- = ----------------------- = -----------------------
-    !  Cv + T*[d(Cp)/dT]   Cp/gamma + T*[d(Cp)/dT]   Cp + gamma*T*[d(Cp)/dT]
+    ie = min(ib + tile_sz - 1, n2)
+    nt = ie - ib + 1
     !
-    temp = gpsp(n,ntemp)
-    gamm = gpsp(n,ngamm)
-    cp   = gpsp(n,ncp)
+    ! 1. Compute the species mass fraction gradients and tile mass fractions.
     !
-    coeff = gamm / (cp + gamm*temp*dcpdt(n))
-    !
-    ! Compute the contribution to the temperature gradient
-    ! from the species mass fractions gradients.
-    !
-    valx = zero
-    valy = zero
-    valz = zero
-    !
-    !$ACC LOOP SEQ REDUCTION(+:valx,valy,valz)
     do m = 1,ncs
-      val = rspec(m) - cpi(n,m)
-      valx = valx + val*return_value(n,1,m)
-      valy = valy + val*return_value(n,2,m)
-      valz = valz + val*return_value(n,3,m)
+      do k = 1,nt
+        n = ib + k - 1
+        !
+        rho_inv = one/usp(n,nec)
+        !
+        mass_frac = usp(n,m)*rho_inv
+        !
+        cpi(k,m) = mass_frac
+        !
+        decdx = dcvdx(n,1,nec)*rho_inv
+        decdy = dcvdx(n,2,nec)*rho_inv
+        decdz = dcvdx(n,3,nec)*rho_inv
+        !
+        return_value(n,1,m) = rho_inv*dcvdx(n,1,m) - decdx*mass_frac
+        return_value(n,2,m) = rho_inv*dcvdx(n,2,m) - decdy*mass_frac
+        return_value(n,3,m) = rho_inv*dcvdx(n,3,m) - decdz*mass_frac
+        !
+      end do
     end do
     !
-    ! Multiply the previously computed temperature gradients by the constant
-    ! Cv used in the grad_cv_to_grad_pv_cpg_[321]d subroutines.
+    ! 2. Compute the derivative of the mixture Cp w-r-t temperature: d(Cp)/dT.
     !
-    dtdx = return_value(n,1,nee)*constant_cv
-    dtdy = return_value(n,2,nee)*constant_cv
-    dtdz = return_value(n,3,nee)*constant_cv
+    call compute_mixture_dcpdt(1,nt,cpi,gpsp(ib:ie,ntemp),dcpdt)
     !
-    ! Add the contributions of the species mass fraction gradients to the
-    ! temperature gradient and then scale it by the proper leading coefficient
-    ! computed above.
+    ! 3. Compute the species Cp and temperature gradients per point.
     !
-    return_value(n,1,nee) = coeff*(dtdx + temp*valx)
-    return_value(n,2,nee) = coeff*(dtdy + temp*valy)
-    return_value(n,3,nee) = coeff*(dtdz + temp*valz)
+    do k = 1,nt
+      n = ib + k - 1
+      !
+      temp = gpsp(n,ntemp)
+      gamm = gpsp(n,ngamm)
+      cp   = gpsp(n,ncp)
+      !
+      coeff = gamm / (cp + gamm*temp*dcpdt(k))
+      !
+      call compute_species_cp(temp,cpi_pt)
+      !
+      valx = zero
+      valy = zero
+      valz = zero
+      !
+      do m = 1,ncs
+        val = rspec(m) - cpi_pt(m)
+        valx = valx + val*return_value(n,1,m)
+        valy = valy + val*return_value(n,2,m)
+        valz = valz + val*return_value(n,3,m)
+      end do
+      !
+      dtdx = return_value(n,1,nee)*constant_cv
+      dtdy = return_value(n,2,nee)*constant_cv
+      dtdz = return_value(n,3,nee)*constant_cv
+      !
+      return_value(n,1,nee) = coeff*(dtdx + temp*valx)
+      return_value(n,2,nee) = coeff*(dtdy + temp*valy)
+      return_value(n,3,nee) = coeff*(dtdz + temp*valz)
+      !
+    end do
     !
   end do
-  !
-  !$ACC END DATA
-  deallocate ( dcpdt )
-  deallocate ( cpi )
   !
 end subroutine adjust_temp_gradient_for_tpg_3d
 !
@@ -1261,119 +1237,89 @@ subroutine adjust_temp_gradient_for_tpg_2d(n1,n2,usp,gpsp,dcvdx, &
   real(wp), intent(inout) :: return_value(:,:,:)
   !
   !.. Local Scalars ..
-  integer  :: m,n,np
+  integer  :: ib,ie,k,m,n,nt
   real(wp) :: rho_inv,mass_frac
   real(wp) :: decdx,decdy,dtdx,dtdy
   real(wp) :: val,valx,valy
   real(wp) :: temp,gamm,cp
   real(wp) :: constant_cv,coeff
   !
-  !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: dcpdt(:)
-  real(wp), allocatable :: cpi(:,:)
+  !.. Local Parameters ..
+  integer, parameter :: tile_sz = 128
+  !
+  !.. Local Arrays ..
+  real(wp) :: dcpdt(1:tile_sz)
+  real(wp) :: cpi(1:tile_sz,1:ncs)
+  real(wp) :: cpi_pt(1:ncs)
   !
 continue
   !
-  np = size(usp,dim=1)
-  !
   constant_cv = rgasref_nd / (gam - one)
   !
-  allocate ( cpi(1:np,1:ncs) )
-  allocate ( dcpdt(1:np) )
-  !$ACC DATA CREATE(cpi,dcpdt)
+  ! Process in L1-resident stack tiles to avoid full-domain heap allocations
+  ! while preserving pure procedure semantics.
   !
-  ! The location for the temperature gradient currently contains the temperature
-  ! gradient based on a constant 'specific heat at constant volume', i.e.,
-  ! constant gamma and Cp. For a gas mixture, gamma and Cp vary w-r-t mass
-  ! fractions and temperature so we need to correct the temperature gradient
-  ! accordingly.
-  !
-  ! Using the product rule:
-  !
-  ! 1. Compute the species mass fraction gradients. Also compute the species
-  !    mass fractions which will be needed to compute d(Cp)/dT.
-  !    NOTE: Temporarily store the species mass fractions in cpi
-  !
-  !$ACC PARALLEL LOOP COLLAPSE(2) PRESENT(usp,cpi,dcvdx,return_value)
-  do m = 1,ncs
-    do n = n1,n2
-      !
-      rho_inv = one/usp(n,nec)
-      !
-      mass_frac = usp(n,m)*rho_inv
-      !
-      cpi(n,m) = mass_frac
-      !
-      decdx = dcvdx(n,1,nec)*rho_inv
-      decdy = dcvdx(n,2,nec)*rho_inv
-      !
-      return_value(n,1,m) = rho_inv*dcvdx(n,1,m) - decdx*mass_frac
-      return_value(n,2,m) = rho_inv*dcvdx(n,2,m) - decdy*mass_frac
-      !
-    end do
-  end do
-  !
-  ! 2. Compute the derivative of the mixture Cp w-r-t temperature: d(Cp)/dT.
-  !    NOTE: The species mass fractions are temporarily being stored in cpi.
-  !
-  call compute_mixture_dcpdt(n1,n2,cpi,gpsp(:,ntemp),dcpdt)
-  !
-  ! 3. Compute the species Cp.
-  ! NOTE: cpi currently contains the species mass fractions. These are not
-  !       needed in compute_species_cp, so the species mass fractions in
-  !       cpi will simply be overwritten by the species Cp.
-  !
-  call compute_species_cp(n1,n2,gpsp(:,ntemp),cpi)
-  !
-  ! 4. Compute the temperature gradients of a thermally perfect gas mixture
-  !
-  !$ACC PARALLEL LOOP PRESENT(rspec,cpi,dcpdt,gpsp,return_value)
-  do n = n1,n2
+  do ib = n1,n2,tile_sz
     !
-    ! Compute the leading coefficient for the temperature gradient. For a
-    ! calorically perfect gas, this coefficient is 1/Cv; for a thermally
-    ! perfect gas mixture, this coefficient is:
-    !          1                      1                       gamma
-    !  ----------------- = ----------------------- = -----------------------
-    !  Cv + T*[d(Cp)/dT]   Cp/gamma + T*[d(Cp)/dT]   Cp + gamma*T*[d(Cp)/dT]
+    ie = min(ib + tile_sz - 1, n2)
+    nt = ie - ib + 1
     !
-    temp = gpsp(n,ntemp)
-    gamm = gpsp(n,ngamm)
-    cp   = gpsp(n,ncp)
+    ! 1. Compute the species mass fraction gradients and tile mass fractions.
     !
-    coeff = gamm / (cp + gamm*temp*dcpdt(n))
-    !
-    ! Compute the contribution to the temperature gradient
-    ! from the species mass fractions gradients.
-    !
-    valx = zero
-    valy = zero
-    !
-    !$ACC LOOP SEQ REDUCTION(+:valx,valy)
     do m = 1,ncs
-      val = rspec(m) - cpi(n,m)
-      valx = valx + val*return_value(n,1,m)
-      valy = valy + val*return_value(n,2,m)
+      do k = 1,nt
+        n = ib + k - 1
+        !
+        rho_inv = one/usp(n,nec)
+        !
+        mass_frac = usp(n,m)*rho_inv
+        !
+        cpi(k,m) = mass_frac
+        !
+        decdx = dcvdx(n,1,nec)*rho_inv
+        decdy = dcvdx(n,2,nec)*rho_inv
+        !
+        return_value(n,1,m) = rho_inv*dcvdx(n,1,m) - decdx*mass_frac
+        return_value(n,2,m) = rho_inv*dcvdx(n,2,m) - decdy*mass_frac
+        !
+      end do
     end do
     !
-    ! Multiply the previously computed temperature gradients by the constant
-    ! Cv used in the grad_cv_to_grad_pv_cpg_[321]d subroutines.
+    ! 2. Compute the derivative of the mixture Cp w-r-t temperature: d(Cp)/dT.
     !
-    dtdx = return_value(n,1,nee)*constant_cv
-    dtdy = return_value(n,2,nee)*constant_cv
+    call compute_mixture_dcpdt(1,nt,cpi,gpsp(ib:ie,ntemp),dcpdt)
     !
-    ! Add the contributions of the species mass fraction gradients to the
-    ! temperature gradient and then scale it by the proper leading coefficient
-    ! computed above.
+    ! 3. Compute the species Cp and temperature gradients per point.
     !
-    return_value(n,1,nee) = coeff*(dtdx + temp*valx)
-    return_value(n,2,nee) = coeff*(dtdy + temp*valy)
+    do k = 1,nt
+      n = ib + k - 1
+      !
+      temp = gpsp(n,ntemp)
+      gamm = gpsp(n,ngamm)
+      cp   = gpsp(n,ncp)
+      !
+      coeff = gamm / (cp + gamm*temp*dcpdt(k))
+      !
+      call compute_species_cp(temp,cpi_pt)
+      !
+      valx = zero
+      valy = zero
+      !
+      do m = 1,ncs
+        val = rspec(m) - cpi_pt(m)
+        valx = valx + val*return_value(n,1,m)
+        valy = valy + val*return_value(n,2,m)
+      end do
+      !
+      dtdx = return_value(n,1,nee)*constant_cv
+      dtdy = return_value(n,2,nee)*constant_cv
+      !
+      return_value(n,1,nee) = coeff*(dtdx + temp*valx)
+      return_value(n,2,nee) = coeff*(dtdy + temp*valy)
+      !
+    end do
     !
   end do
-  !
-  !$ACC END DATA
-  deallocate ( dcpdt )
-  deallocate ( cpi )
   !
 end subroutine adjust_temp_gradient_for_tpg_2d
 !
@@ -1399,113 +1345,83 @@ subroutine adjust_temp_gradient_for_tpg_1d(n1,n2,usp,gpsp,dcvdx, &
   real(wp), intent(inout) :: return_value(:,:,:)
   !
   !.. Local Scalars ..
-  integer  :: m,n,np
+  integer  :: ib,ie,k,m,n,nt
   real(wp) :: rho_inv,mass_frac
   real(wp) :: decdx,dtdx
   real(wp) :: val,valx
   real(wp) :: temp,gamm,cp
   real(wp) :: constant_cv,coeff
   !
-  !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: dcpdt(:)
-  real(wp), allocatable :: cpi(:,:)
+  !.. Local Parameters ..
+  integer, parameter :: tile_sz = 128
+  !
+  !.. Local Arrays ..
+  real(wp) :: dcpdt(1:tile_sz)
+  real(wp) :: cpi(1:tile_sz,1:ncs)
+  real(wp) :: cpi_pt(1:ncs)
   !
 continue
   !
-  np = size(usp,dim=1)
-  !
   constant_cv = rgasref_nd / (gam - one)
   !
-  allocate ( cpi(1:np,1:ncs) )
-  allocate ( dcpdt(1:np) )
-  !$ACC DATA CREATE(cpi,dcpdt)
+  ! Process in L1-resident stack tiles to avoid full-domain heap allocations
+  ! while preserving pure procedure semantics.
   !
-  ! The location for the temperature gradient currently contains the temperature
-  ! gradient based on a constant 'specific heat at constant volume', i.e.,
-  ! constant gamma and Cp. For a gas mixture, gamma and Cp vary w-r-t mass
-  ! fractions and temperature so we need to correct the temperature gradient
-  ! accordingly.
-  !
-  ! Using the product rule:
-  !
-  ! 1. Compute the species mass fraction gradients. Also compute the species
-  !    mass fractions which will be needed to compute d(Cp)/dT.
-  !    NOTE: Temporarily store the species mass fractions in cpi
-  !
-  !$ACC PARALLEL LOOP COLLAPSE(2) PRESENT(usp,cpi,dcvdx,return_value)
-  do m = 1,ncs
-    do n = n1,n2
-      !
-      rho_inv = one/usp(n,nec)
-      !
-      mass_frac = usp(n,m)*rho_inv
-      !
-      cpi(n,m) = mass_frac
-      !
-      decdx = dcvdx(n,1,nec)*rho_inv
-      !
-      return_value(n,1,m) = rho_inv*dcvdx(n,1,m) - decdx*mass_frac
-      !
-    end do
-  end do
-  !
-  ! 2. Compute the derivative of the mixture Cp w-r-t temperature: d(Cp)/dT.
-  !    NOTE: The species mass fractions are temporarily being stored in cpi.
-  !
-  call compute_mixture_dcpdt(n1,n2,cpi,gpsp(:,ntemp),dcpdt)
-  !
-  ! 3. Compute the species Cp.
-  ! NOTE: cpi currently contains the species mass fractions. These are not
-  !       needed in compute_species_cp, so the species mass fractions in
-  !       cpi will simply be overwritten by the species Cp.
-  !
-  call compute_species_cp(n1,n2,gpsp(:,ntemp),cpi)
-  !
-  ! 4. Compute the temperature gradients of a thermally perfect gas mixture
-  !
-  !$ACC PARALLEL LOOP PRESENT(rspec,cpi,dcpdt,gpsp,return_value)
-  do n = n1,n2
+  do ib = n1,n2,tile_sz
     !
-    ! Compute the leading coefficient for the temperature gradient. For a
-    ! calorically perfect gas, this coefficient is 1/Cv; for a thermally
-    ! perfect gas mixture, this coefficient is:
-    !          1                      1                       gamma
-    !  ----------------- = ----------------------- = -----------------------
-    !  Cv + T*[d(Cp)/dT]   Cp/gamma + T*[d(Cp)/dT]   Cp + gamma*T*[d(Cp)/dT]
+    ie = min(ib + tile_sz - 1, n2)
+    nt = ie - ib + 1
     !
-    temp = gpsp(n,ntemp)
-    gamm = gpsp(n,ngamm)
-    cp   = gpsp(n,ncp)
+    ! 1. Compute the species mass fraction gradients and tile mass fractions.
     !
-    coeff = gamm / (cp + gamm*temp*dcpdt(n))
-    !
-    ! Compute the contribution to the temperature gradient
-    ! from the species mass fractions gradients.
-    !
-    valx = zero
-    !
-    !$ACC LOOP SEQ REDUCTION(+:valx)
     do m = 1,ncs
-      val = rspec(m) - cpi(n,m)
-      valx = valx + val*return_value(n,1,m)
+      do k = 1,nt
+        n = ib + k - 1
+        !
+        rho_inv = one/usp(n,nec)
+        !
+        mass_frac = usp(n,m)*rho_inv
+        !
+        cpi(k,m) = mass_frac
+        !
+        decdx = dcvdx(n,1,nec)*rho_inv
+        !
+        return_value(n,1,m) = rho_inv*dcvdx(n,1,m) - decdx*mass_frac
+        !
+      end do
     end do
     !
-    ! Multiply the previously computed temperature gradients by the constant
-    ! Cv used in the grad_cv_to_grad_pv_cpg_[321]d subroutines.
+    ! 2. Compute the derivative of the mixture Cp w-r-t temperature: d(Cp)/dT.
     !
-    dtdx = return_value(n,1,nee)*constant_cv
+    call compute_mixture_dcpdt(1,nt,cpi,gpsp(ib:ie,ntemp),dcpdt)
     !
-    ! Add the contributions of the species mass fraction gradients to the
-    ! temperature gradient and then scale it by the proper leading coefficient
-    ! computed above.
+    ! 3. Compute the species Cp and temperature gradients per point.
     !
-    return_value(n,1,nee) = coeff*(dtdx + temp*valx)
+    do k = 1,nt
+      n = ib + k - 1
+      !
+      temp = gpsp(n,ntemp)
+      gamm = gpsp(n,ngamm)
+      cp   = gpsp(n,ncp)
+      !
+      coeff = gamm / (cp + gamm*temp*dcpdt(k))
+      !
+      call compute_species_cp(temp,cpi_pt)
+      !
+      valx = zero
+      !
+      do m = 1,ncs
+        val = rspec(m) - cpi_pt(m)
+        valx = valx + val*return_value(n,1,m)
+      end do
+      !
+      dtdx = return_value(n,1,nee)*constant_cv
+      !
+      return_value(n,1,nee) = coeff*(dtdx + temp*valx)
+      !
+    end do
     !
   end do
-  !
-  !$ACC END DATA
-  deallocate ( dcpdt )
-  deallocate ( cpi )
   !
 end subroutine adjust_temp_gradient_for_tpg_1d
 !
@@ -1532,151 +1448,109 @@ subroutine adjust_temp_grad_for_tpg_3d(n1,n2,usp,gpsp,dcvdx, &
   real(wp), intent(inout) :: output_variables(:,:)
   !
   !.. Local Scalars ..
-  integer  :: m,n,np
+  integer  :: ib,ie,k,m,n,nt
   real(wp) :: rho_inv,ymf
   real(wp) :: decdx,decdy,decdz,dtdx,dtdy,dtdz
   real(wp) :: val,valx,valy,valz
   real(wp) :: temp,gamm,cp,dcpdt
   real(wp) :: constant_cv,coeff,cv_inv
   !
-  !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: dcpidt(:,:)
-  real(wp), allocatable :: cpi(:,:)
-  real(wp), allocatable :: mass_frac(:,:)
+  !.. Local Parameters ..
+  integer, parameter :: tile_sz = 128
+  !
+  !.. Local Arrays ..
+  real(wp) :: dcpidt(1:tile_sz,1:ncs)
+  real(wp) :: mass_frac(1:tile_sz,1:ncs)
+  real(wp) :: cpi_pt(1:ncs)
   !
 continue
-  !
-  np = size(usp,dim=1)
   !
   cv_inv = (gam - one) / rgasref_nd
   constant_cv = rgasref_nd / (gam - one)
   !
-  allocate ( mass_frac(1:np,1:ncs) )
-  allocate ( cpi(1:np,1:ncs) )
-  allocate ( dcpidt(1:np,1:ncs) )
-  !$ACC DATA CREATE(cpi,dcpidt)
-  !
-  ! The location for the temperature gradient currently contains the temperature
-  ! gradient based on a constant 'specific heat at constant volume', i.e.,
-  ! constant gamma and Cp. For a gas mixture, gamma and Cp vary w-r-t mass
-  ! fractions and temperature so we need to correct the temperature gradient
-  ! accordingly.
-  !
-  ! Using the product rule:
-  !
-  ! 1. Compute the species mass fraction gradients. Also compute the species
-  !    mass fractions which will be needed to compute d(Cp)/dT.
-  !    NOTE: Temporarily store the species mass fractions in cpi
-  !
-  !$ACC PARALLEL LOOP COLLAPSE(2) PRESENT(usp,cpi,dcvdx,return_value)
-  do m = 1,ncs
-    do n = n1,n2
-      !
-      rho_inv = one/usp(n,nec)
-      !
-      ymf = usp(n,m)*rho_inv
-      !
-      mass_frac(n,m) = ymf
-      !
-      decdx = dcvdx(n,1,nec)*rho_inv
-      decdy = dcvdx(n,2,nec)*rho_inv
-      decdz = dcvdx(n,3,nec)*rho_inv
-      !
-      return_value(n,1,m) = rho_inv*dcvdx(n,1,m) - decdx*ymf
-      return_value(n,2,m) = rho_inv*dcvdx(n,2,m) - decdy*ymf
-      return_value(n,3,m) = rho_inv*dcvdx(n,3,m) - decdz*ymf
-      !
-    end do
-  end do
-  !
-  ! 2. Compute the derivative of the mixture Cp w-r-t temperature: d(Cp)/dT.
-  !    NOTE: The species mass fractions are temporarily being stored in cpi.
-  !
-  call compute_species_dcpdt(n1,n2,gpsp(:,ntemp),dcpidt)
-  !
-  ! 3. Compute the species Cp.
-  ! NOTE: cpi currently contains the species mass fractions. These are not
-  !       needed in compute_species_cp, so the species mass fractions in
-  !       cpi will simply be overwritten by the species Cp.
-  !
-  call compute_species_cp(n1,n2,gpsp(:,ntemp),cpi)
-  !
-  ! 4. Compute the temperature gradients of a thermally perfect gas mixture
-  !
-  !$ACC PARALLEL LOOP PRESENT(rspec,cpi,dcpidt,gpsp,return_value)
-  do n = n1,n2
+  do ib = n1,n2,tile_sz
     !
-    ! Multiply the previously computed temperature gradients by the constant
-    ! Cv used in the grad_cv_to_grad_pv_cpg_[321]d subroutines.
+    ie = min(ib + tile_sz - 1, n2)
+    nt = ie - ib + 1
     !
-    output_variables(n,1) = return_value(n,1,nee)
-    output_variables(n,2) = return_value(n,2,nee)
-    output_variables(n,3) = return_value(n,3,nee)
-    !
-    dtdx = return_value(n,1,nee)*constant_cv
-    dtdy = return_value(n,2,nee)*constant_cv
-    dtdz = return_value(n,3,nee)*constant_cv
-    !
-    ! Compute the leading coefficient for the temperature gradient. For a
-    ! calorically perfect gas, this coefficient is 1/Cv; for a thermally
-    ! perfect gas mixture, this coefficient is:
-    !          1                      1                       gamma
-    !  ----------------- = ----------------------- = -----------------------
-    !  Cv + T*[d(Cp)/dT]   Cp/gamma + T*[d(Cp)/dT]   Cp + gamma*T*[d(Cp)/dT]
-    !
-    temp = gpsp(n,ntemp)
-    gamm = gpsp(n,ngamm)
-    cp   = gpsp(n,ncp)
-    !
-    dcpdt = zero
     do m = 1,ncs
-      dcpdt = dcpdt + mass_frac(n,m)*dcpidt(n,m)
+      do k = 1,nt
+        n = ib + k - 1
+        !
+        rho_inv = one/usp(n,nec)
+        !
+        ymf = usp(n,m)*rho_inv
+        !
+        mass_frac(k,m) = ymf
+        !
+        decdx = dcvdx(n,1,nec)*rho_inv
+        decdy = dcvdx(n,2,nec)*rho_inv
+        decdz = dcvdx(n,3,nec)*rho_inv
+        !
+        return_value(n,1,m) = rho_inv*dcvdx(n,1,m) - decdx*ymf
+        return_value(n,2,m) = rho_inv*dcvdx(n,2,m) - decdy*ymf
+        return_value(n,3,m) = rho_inv*dcvdx(n,3,m) - decdz*ymf
+        !
+      end do
     end do
     !
-    coeff = gamm / (cp + gamm*temp*dcpdt)
+    call compute_species_dcpdt(1,nt,gpsp(ib:ie,ntemp),dcpidt)
     !
-    output_variables(n,3+2*ncs+1) = dcpdt
-    output_variables(n,3+2*ncs+2) = temp
-    output_variables(n,3+2*ncs+3) = cp
-    output_variables(n,3+2*ncs+4) = gamm
-    output_variables(n,3+2*ncs+5) = coeff
-    output_variables(n,3+2*ncs+6) = constant_cv
-    output_variables(n,3+2*ncs+7) = cv_inv
-    !
-    ! Compute the contribution to the temperature gradient
-    ! from the species mass fractions gradients.
-    !
-    valx = zero
-    valy = zero
-    valz = zero
-    !
-    !$ACC LOOP SEQ REDUCTION(+:valx,valy,valz)
-    do m = 1,ncs
+    do k = 1,nt
+      n = ib + k - 1
       !
-      val = rspec(m) - cpi(n,m)
-      valx = valx + val*return_value(n,1,m)
-      valy = valy + val*return_value(n,2,m)
-      valz = valz + val*return_value(n,3,m)
+      output_variables(n,1) = return_value(n,1,nee)
+      output_variables(n,2) = return_value(n,2,nee)
+      output_variables(n,3) = return_value(n,3,nee)
       !
-      output_variables(n,3+m) = -val
-      output_variables(n,3+ncs+m) = dcpidt(n,m)
+      dtdx = return_value(n,1,nee)*constant_cv
+      dtdy = return_value(n,2,nee)*constant_cv
+      dtdz = return_value(n,3,nee)*constant_cv
+      !
+      temp = gpsp(n,ntemp)
+      gamm = gpsp(n,ngamm)
+      cp   = gpsp(n,ncp)
+      !
+      call compute_species_cp(temp,cpi_pt)
+      !
+      dcpdt = zero
+      do m = 1,ncs
+        dcpdt = dcpdt + mass_frac(k,m)*dcpidt(k,m)
+      end do
+      !
+      coeff = gamm / (cp + gamm*temp*dcpdt)
+      !
+      output_variables(n,3+2*ncs+1) = dcpdt
+      output_variables(n,3+2*ncs+2) = temp
+      output_variables(n,3+2*ncs+3) = cp
+      output_variables(n,3+2*ncs+4) = gamm
+      output_variables(n,3+2*ncs+5) = coeff
+      output_variables(n,3+2*ncs+6) = constant_cv
+      output_variables(n,3+2*ncs+7) = cv_inv
+      !
+      valx = zero
+      valy = zero
+      valz = zero
+      !
+      do m = 1,ncs
+        !
+        val = rspec(m) - cpi_pt(m)
+        valx = valx + val*return_value(n,1,m)
+        valy = valy + val*return_value(n,2,m)
+        valz = valz + val*return_value(n,3,m)
+        !
+        output_variables(n,3+m) = -val
+        output_variables(n,3+ncs+m) = dcpidt(k,m)
+        !
+      end do
+      !
+      return_value(n,1,nee) = coeff*(dtdx + temp*valx)
+      return_value(n,2,nee) = coeff*(dtdy + temp*valy)
+      return_value(n,3,nee) = coeff*(dtdz + temp*valz)
       !
     end do
-    !
-    ! Add the contributions of the species mass fraction gradients to the
-    ! temperature gradient and then scale it by the proper leading coefficient
-    ! computed above.
-    !
-    return_value(n,1,nee) = coeff*(dtdx + temp*valx)
-    return_value(n,2,nee) = coeff*(dtdy + temp*valy)
-    return_value(n,3,nee) = coeff*(dtdz + temp*valz)
     !
   end do
-  !
-  !$ACC END DATA
-  deallocate ( dcpidt )
-  deallocate ( cpi )
-  deallocate ( mass_frac )
   !
 end subroutine adjust_temp_grad_for_tpg_3d
 !
@@ -1703,144 +1577,102 @@ subroutine adjust_temp_grad_for_tpg_2d(n1,n2,usp,gpsp,dcvdx, &
   real(wp), intent(inout) :: output_variables(:,:)
   !
   !.. Local Scalars ..
-  integer  :: m,n,np
+  integer  :: ib,ie,k,m,n,nt
   real(wp) :: rho_inv,ymf
   real(wp) :: decdx,decdy,dtdx,dtdy
   real(wp) :: val,valx,valy
   real(wp) :: temp,gamm,cp,dcpdt
   real(wp) :: constant_cv,coeff,cv_inv
   !
-  !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: dcpidt(:,:)
-  real(wp), allocatable :: cpi(:,:)
-  real(wp), allocatable :: mass_frac(:,:)
+  !.. Local Parameters ..
+  integer, parameter :: tile_sz = 128
+  !
+  !.. Local Arrays ..
+  real(wp) :: dcpidt(1:tile_sz,1:ncs)
+  real(wp) :: mass_frac(1:tile_sz,1:ncs)
+  real(wp) :: cpi_pt(1:ncs)
   !
 continue
-  !
-  np = size(usp,dim=1)
   !
   cv_inv = (gam - one) / rgasref_nd
   constant_cv = rgasref_nd / (gam - one)
   !
-  allocate ( mass_frac(1:np,1:ncs) )
-  allocate ( cpi(1:np,1:ncs) )
-  allocate ( dcpidt(1:np,1:ncs) )
-  !$ACC DATA CREATE(cpi,dcpidt)
-  !
-  ! The location for the temperature gradient currently contains the temperature
-  ! gradient based on a constant 'specific heat at constant volume', i.e.,
-  ! constant gamma and Cp. For a gas mixture, gamma and Cp vary w-r-t mass
-  ! fractions and temperature so we need to correct the temperature gradient
-  ! accordingly.
-  !
-  ! Using the product rule:
-  !
-  ! 1. Compute the species mass fraction gradients. Also compute the species
-  !    mass fractions which will be needed to compute d(Cp)/dT.
-  !    NOTE: Temporarily store the species mass fractions in cpi
-  !
-  !$ACC PARALLEL LOOP COLLAPSE(2) PRESENT(usp,cpi,dcvdx,return_value)
-  do m = 1,ncs
-    do n = n1,n2
-      !
-      rho_inv = one/usp(n,nec)
-      !
-      ymf = usp(n,m)*rho_inv
-      !
-      mass_frac(n,m) = ymf
-      !
-      decdx = dcvdx(n,1,nec)*rho_inv
-      decdy = dcvdx(n,2,nec)*rho_inv
-      !
-      return_value(n,1,m) = rho_inv*dcvdx(n,1,m) - decdx*ymf
-      return_value(n,2,m) = rho_inv*dcvdx(n,2,m) - decdy*ymf
-      !
-    end do
-  end do
-  !
-  ! 2. Compute the derivative of the mixture Cp w-r-t temperature: d(Cp)/dT.
-  !    NOTE: The species mass fractions are temporarily being stored in cpi.
-  !
-  call compute_species_dcpdt(n1,n2,gpsp(:,ntemp),dcpidt)
-  !
-  ! 3. Compute the species Cp.
-  ! NOTE: cpi currently contains the species mass fractions. These are not
-  !       needed in compute_species_cp, so the species mass fractions in
-  !       cpi will simply be overwritten by the species Cp.
-  !
-  call compute_species_cp(n1,n2,gpsp(:,ntemp),cpi)
-  !
-  ! 4. Compute the temperature gradients of a thermally perfect gas mixture
-  !
-  !$ACC PARALLEL LOOP PRESENT(rspec,cpi,dcpidt,gpsp,return_value)
-  do n = n1,n2
+  do ib = n1,n2,tile_sz
     !
-    ! Multiply the previously computed temperature gradients by the constant
-    ! Cv used in the grad_cv_to_grad_pv_cpg_[321]d subroutines.
+    ie = min(ib + tile_sz - 1, n2)
+    nt = ie - ib + 1
     !
-    output_variables(n,1) = return_value(n,1,nee)
-    output_variables(n,2) = return_value(n,2,nee)
-    !
-    dtdx = return_value(n,1,nee)*constant_cv
-    dtdy = return_value(n,2,nee)*constant_cv
-    !
-    ! Compute the leading coefficient for the temperature gradient. For a
-    ! calorically perfect gas, this coefficient is 1/Cv; for a thermally
-    ! perfect gas mixture, this coefficient is:
-    !          1                      1                       gamma
-    !  ----------------- = ----------------------- = -----------------------
-    !  Cv + T*[d(Cp)/dT]   Cp/gamma + T*[d(Cp)/dT]   Cp + gamma*T*[d(Cp)/dT]
-    !
-    temp = gpsp(n,ntemp)
-    gamm = gpsp(n,ngamm)
-    cp   = gpsp(n,ncp)
-    !
-    dcpdt = zero
     do m = 1,ncs
-      dcpdt = dcpdt + mass_frac(n,m)*dcpidt(n,m)
+      do k = 1,nt
+        n = ib + k - 1
+        !
+        rho_inv = one/usp(n,nec)
+        !
+        ymf = usp(n,m)*rho_inv
+        !
+        mass_frac(k,m) = ymf
+        !
+        decdx = dcvdx(n,1,nec)*rho_inv
+        decdy = dcvdx(n,2,nec)*rho_inv
+        !
+        return_value(n,1,m) = rho_inv*dcvdx(n,1,m) - decdx*ymf
+        return_value(n,2,m) = rho_inv*dcvdx(n,2,m) - decdy*ymf
+        !
+      end do
     end do
     !
-    coeff = gamm / (cp + gamm*temp*dcpdt)
+    call compute_species_dcpdt(1,nt,gpsp(ib:ie,ntemp),dcpidt)
     !
-    output_variables(n,2+2*ncs+1) = dcpdt
-    output_variables(n,2+2*ncs+2) = temp
-    output_variables(n,2+2*ncs+3) = cp
-    output_variables(n,2+2*ncs+4) = gamm
-    output_variables(n,2+2*ncs+5) = coeff
-    output_variables(n,2+2*ncs+6) = constant_cv
-    output_variables(n,2+2*ncs+7) = cv_inv
-    !
-    ! Compute the contribution to the temperature gradient
-    ! from the species mass fractions gradients.
-    !
-    valx = zero
-    valy = zero
-    !
-    !$ACC LOOP SEQ REDUCTION(+:valx,valy,valz)
-    do m = 1,ncs
+    do k = 1,nt
+      n = ib + k - 1
       !
-      val = rspec(m) - cpi(n,m)
-      valx = valx + val*return_value(n,1,m)
-      valy = valy + val*return_value(n,2,m)
+      output_variables(n,1) = return_value(n,1,nee)
+      output_variables(n,2) = return_value(n,2,nee)
       !
-      output_variables(n,2+m) = -val
-      output_variables(n,2+ncs+m) = dcpidt(n,m)
+      dtdx = return_value(n,1,nee)*constant_cv
+      dtdy = return_value(n,2,nee)*constant_cv
+      !
+      temp = gpsp(n,ntemp)
+      gamm = gpsp(n,ngamm)
+      cp   = gpsp(n,ncp)
+      !
+      call compute_species_cp(temp,cpi_pt)
+      !
+      dcpdt = zero
+      do m = 1,ncs
+        dcpdt = dcpdt + mass_frac(k,m)*dcpidt(k,m)
+      end do
+      !
+      coeff = gamm / (cp + gamm*temp*dcpdt)
+      !
+      output_variables(n,2+2*ncs+1) = dcpdt
+      output_variables(n,2+2*ncs+2) = temp
+      output_variables(n,2+2*ncs+3) = cp
+      output_variables(n,2+2*ncs+4) = gamm
+      output_variables(n,2+2*ncs+5) = coeff
+      output_variables(n,2+2*ncs+6) = constant_cv
+      output_variables(n,2+2*ncs+7) = cv_inv
+      !
+      valx = zero
+      valy = zero
+      !
+      do m = 1,ncs
+        !
+        val = rspec(m) - cpi_pt(m)
+        valx = valx + val*return_value(n,1,m)
+        valy = valy + val*return_value(n,2,m)
+        !
+        output_variables(n,2+m) = -val
+        output_variables(n,2+ncs+m) = dcpidt(k,m)
+        !
+      end do
+      !
+      return_value(n,1,nee) = coeff*(dtdx + temp*valx)
+      return_value(n,2,nee) = coeff*(dtdy + temp*valy)
       !
     end do
-    !
-    ! Add the contributions of the species mass fraction gradients to the
-    ! temperature gradient and then scale it by the proper leading coefficient
-    ! computed above.
-    !
-    return_value(n,1,nee) = coeff*(dtdx + temp*valx)
-    return_value(n,2,nee) = coeff*(dtdy + temp*valy)
     !
   end do
-  !
-  !$ACC END DATA
-  deallocate ( dcpidt )
-  deallocate ( cpi )
-  deallocate ( mass_frac )
   !
 end subroutine adjust_temp_grad_for_tpg_2d
 !
@@ -1867,137 +1699,95 @@ subroutine adjust_temp_grad_for_tpg_1d(n1,n2,usp,gpsp,dcvdx, &
   real(wp), intent(inout) :: output_variables(:,:)
   !
   !.. Local Scalars ..
-  integer  :: m,n,np
+  integer  :: ib,ie,k,m,n,nt
   real(wp) :: rho_inv,ymf
   real(wp) :: decdx,dtdx
   real(wp) :: val,valx
   real(wp) :: temp,gamm,cp,dcpdt
   real(wp) :: constant_cv,coeff,cv_inv
   !
-  !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: dcpidt(:,:)
-  real(wp), allocatable :: cpi(:,:)
-  real(wp), allocatable :: mass_frac(:,:)
+  !.. Local Parameters ..
+  integer, parameter :: tile_sz = 128
+  !
+  !.. Local Arrays ..
+  real(wp) :: dcpidt(1:tile_sz,1:ncs)
+  real(wp) :: mass_frac(1:tile_sz,1:ncs)
+  real(wp) :: cpi_pt(1:ncs)
   !
 continue
-  !
-  np = size(usp,dim=1)
   !
   cv_inv = (gam - one) / rgasref_nd
   constant_cv = rgasref_nd / (gam - one)
   !
-  allocate ( mass_frac(1:np,1:ncs) )
-  allocate ( cpi(1:np,1:ncs) )
-  allocate ( dcpidt(1:np,1:ncs) )
-  !$ACC DATA CREATE(cpi,dcpidt)
-  !
-  ! The location for the temperature gradient currently contains the temperature
-  ! gradient based on a constant 'specific heat at constant volume', i.e.,
-  ! constant gamma and Cp. For a gas mixture, gamma and Cp vary w-r-t mass
-  ! fractions and temperature so we need to correct the temperature gradient
-  ! accordingly.
-  !
-  ! Using the product rule:
-  !
-  ! 1. Compute the species mass fraction gradients. Also compute the species
-  !    mass fractions which will be needed to compute d(Cp)/dT.
-  !    NOTE: Temporarily store the species mass fractions in cpi
-  !
-  !$ACC PARALLEL LOOP COLLAPSE(2) PRESENT(usp,cpi,dcvdx,return_value)
-  do m = 1,ncs
-    do n = n1,n2
-      !
-      rho_inv = one/usp(n,nec)
-      !
-      ymf = usp(n,m)*rho_inv
-      !
-      mass_frac(n,m) = ymf
-      !
-      decdx = dcvdx(n,1,nec)*rho_inv
-      !
-      return_value(n,1,m) = rho_inv*dcvdx(n,1,m) - decdx*ymf
-      !
-    end do
-  end do
-  !
-  ! 2. Compute the derivative of the mixture Cp w-r-t temperature: d(Cp)/dT.
-  !    NOTE: The species mass fractions are temporarily being stored in cpi.
-  !
-  call compute_species_dcpdt(n1,n2,gpsp(:,ntemp),dcpidt)
-  !
-  ! 3. Compute the species Cp.
-  ! NOTE: cpi currently contains the species mass fractions. These are not
-  !       needed in compute_species_cp, so the species mass fractions in
-  !       cpi will simply be overwritten by the species Cp.
-  !
-  call compute_species_cp(n1,n2,gpsp(:,ntemp),cpi)
-  !
-  ! 4. Compute the temperature gradients of a thermally perfect gas mixture
-  !
-  !$ACC PARALLEL LOOP PRESENT(rspec,cpi,dcpidt,gpsp,return_value)
-  do n = n1,n2
+  do ib = n1,n2,tile_sz
     !
-    ! Multiply the previously computed temperature gradients by the constant
-    ! Cv used in the grad_cv_to_grad_pv_cpg_[321]d subroutines.
+    ie = min(ib + tile_sz - 1, n2)
+    nt = ie - ib + 1
     !
-    output_variables(n,1) = return_value(n,1,nee)
-    !
-    dtdx = return_value(n,1,nee)*constant_cv
-    !
-    ! Compute the leading coefficient for the temperature gradient. For a
-    ! calorically perfect gas, this coefficient is 1/Cv; for a thermally
-    ! perfect gas mixture, this coefficient is:
-    !          1                      1                       gamma
-    !  ----------------- = ----------------------- = -----------------------
-    !  Cv + T*[d(Cp)/dT]   Cp/gamma + T*[d(Cp)/dT]   Cp + gamma*T*[d(Cp)/dT]
-    !
-    temp = gpsp(n,ntemp)
-    gamm = gpsp(n,ngamm)
-    cp   = gpsp(n,ncp)
-    !
-    dcpdt = zero
     do m = 1,ncs
-      dcpdt = dcpdt + mass_frac(n,m)*dcpidt(n,m)
+      do k = 1,nt
+        n = ib + k - 1
+        !
+        rho_inv = one/usp(n,nec)
+        !
+        ymf = usp(n,m)*rho_inv
+        !
+        mass_frac(k,m) = ymf
+        !
+        decdx = dcvdx(n,1,nec)*rho_inv
+        !
+        return_value(n,1,m) = rho_inv*dcvdx(n,1,m) - decdx*ymf
+        !
+      end do
     end do
     !
-    coeff = gamm / (cp + gamm*temp*dcpdt)
+    call compute_species_dcpdt(1,nt,gpsp(ib:ie,ntemp),dcpidt)
     !
-    output_variables(n,1+2*ncs+1) = dcpdt
-    output_variables(n,1+2*ncs+2) = temp
-    output_variables(n,1+2*ncs+3) = cp
-    output_variables(n,1+2*ncs+4) = gamm
-    output_variables(n,1+2*ncs+5) = coeff
-    output_variables(n,1+2*ncs+6) = constant_cv
-    output_variables(n,1+2*ncs+7) = cv_inv
-    !
-    ! Compute the contribution to the temperature gradient
-    ! from the species mass fractions gradients.
-    !
-    valx = zero
-    !
-    !$ACC LOOP SEQ REDUCTION(+:valx)
-    do m = 1,ncs
+    do k = 1,nt
+      n = ib + k - 1
       !
-      val = rspec(m) - cpi(n,m)
-      valx = valx + val*return_value(n,1,m)
+      output_variables(n,1) = return_value(n,1,nee)
       !
-      output_variables(n,1+m) = -val
-      output_variables(n,1+ncs+m) = dcpidt(n,m)
+      dtdx = return_value(n,1,nee)*constant_cv
+      !
+      temp = gpsp(n,ntemp)
+      gamm = gpsp(n,ngamm)
+      cp   = gpsp(n,ncp)
+      !
+      call compute_species_cp(temp,cpi_pt)
+      !
+      dcpdt = zero
+      do m = 1,ncs
+        dcpdt = dcpdt + mass_frac(k,m)*dcpidt(k,m)
+      end do
+      !
+      coeff = gamm / (cp + gamm*temp*dcpdt)
+      !
+      output_variables(n,1+2*ncs+1) = dcpdt
+      output_variables(n,1+2*ncs+2) = temp
+      output_variables(n,1+2*ncs+3) = cp
+      output_variables(n,1+2*ncs+4) = gamm
+      output_variables(n,1+2*ncs+5) = coeff
+      output_variables(n,1+2*ncs+6) = constant_cv
+      output_variables(n,1+2*ncs+7) = cv_inv
+      !
+      valx = zero
+      !
+      do m = 1,ncs
+        !
+        val = rspec(m) - cpi_pt(m)
+        valx = valx + val*return_value(n,1,m)
+        !
+        output_variables(n,1+m) = -val
+        output_variables(n,1+ncs+m) = dcpidt(k,m)
+        !
+      end do
+      !
+      return_value(n,1,nee) = coeff*(dtdx + temp*valx)
       !
     end do
-    !
-    ! Add the contributions of the species mass fraction gradients to the
-    ! temperature gradient and then scale it by the proper leading coefficient
-    ! computed above.
-    !
-    return_value(n,1,nee) = coeff*(dtdx + temp*valx)
     !
   end do
-  !
-  !$ACC END DATA
-  deallocate ( dcpidt )
-  deallocate ( cpi )
-  deallocate ( mass_frac )
   !
 end subroutine adjust_temp_grad_for_tpg_1d
 !
@@ -2528,102 +2318,80 @@ subroutine pressure_gradient_tpg_v2_3d(n1,n2,usp,gpsp,dpvdx,return_value)
   real(wp), intent(inout) :: return_value(:,:)
   !
   !.. Local Scalars ..
-  integer  :: n,m,np
+  integer  :: ib,ie,k,n,m,nt
   real(wp) :: gm1_cpg,dpdx_cpg,dpdy_cpg,dpdz_cpg
   real(wp) :: rho,t,cp,gamm,gm1
   real(wp) :: valx,valy,valz,val
   real(wp) :: dtdx,dtdy,dtdz
   real(wp) :: dpdx,dpdy,dpdz
   !
-  !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: dcpdt(:)
-  real(wp), allocatable :: cpi(:,:)
+  !.. Local Parameters ..
+  integer, parameter :: tile_sz = 128
+  !
+  !.. Local Arrays ..
+  real(wp) :: dcpdt(1:tile_sz)
+  real(wp) :: cpi(1:tile_sz,1:ncs)
+  real(wp) :: cpi_pt(1:ncs)
   !
 continue
   !
   gm1_cpg = gam - one
   !
-  np = size(usp,dim=1)
-  !
-  allocate ( cpi(1:np,1:ncs) )
-  allocate ( dcpdt(1:np) )
-  !$ACC DATA CREATE(cpi,dcpdt)
-  !
-  ! 1. Compute the species mass fractions which will be needed to compute
-  !    d(Cp)/dT.
-  !    NOTE: Temporarily store the species mass fractions in cpi
-  !
-  !$ACC PARALLEL LOOP COLLAPSE(2) PRESENT(usp,cpi)
-  do m = 1,ncs
-    do n = n1,n2
-      cpi(n,m) = usp(n,m)/usp(n,nec)
-    end do
-  end do
-  !
-  ! 2. Compute the derivative of the mixture Cp w-r-t temperature: d(Cp)/dT.
-  !    NOTE: The species mass fractions are temporarily being stored in cpi.
-  !
-  call compute_mixture_dcpdt(n1,n2,cpi,gpsp(:,ntemp),dcpdt)
-  !
-  ! 3. Compute the species Cp.
-  ! NOTE: cpi currently contains the species mass fractions. These are not
-  !       needed in compute_species_cp, so the species mass fractions in
-  !       cpi will simply be overwritten by the species Cp.
-  !
-  call compute_species_cp(n1,n2,gpsp(:,ntemp),cpi)
-  !
-  !$ACC PARALLEL LOOP PRESENT(usp,gpsp,dpvdx,cpi,dcpdt,rspec,return_value)
-  do n = n1,n2
+  do ib = n1,n2,tile_sz
     !
-    rho  = usp(n,nec)
-    t    = gpsp(n,ntemp)
-    cp   = gpsp(n,ncp)
-    gamm = gpsp(n,ngamm)
-    gm1  = gamm - one
+    ie = min(ib + tile_sz - 1, n2)
+    nt = ie - ib + 1
     !
-    ! Extract the previously computed CPG dP/dx and divide that by the
-    ! CPG value of (gamma-1) and multiply it by the TPG value of (gamma-1)
-    !
-    dpdx_cpg = return_value(n,1)*gm1/gm1_cpg
-    dpdy_cpg = return_value(n,2)*gm1/gm1_cpg
-    dpdz_cpg = return_value(n,3)*gm1/gm1_cpg
-    !
-    ! Extract the TPG dT/dx
-    !
-    dtdx = dpvdx(n,1,nee)
-    dtdy = dpvdx(n,2,nee)
-    dtdz = dpvdx(n,3,nee)
-    !
-    ! Compute the contribution to the pressure gradient from the species
-    ! mass fractions gradients
-    !
-    valx = zero
-    valy = zero
-    valz = zero
-    !
-    !$ACC LOOP SEQ REDUCTION(+:valx,valy,valz)
     do m = 1,ncs
-      val = gamm*rspec(m) - gm1*cpi(n,m)
-      valx = valx + val*dpvdx(n,1,m)
-      valy = valy + val*dpvdx(n,2,m)
-      valz = valz + val*dpvdx(n,3,m)
+      do k = 1,nt
+        n = ib + k - 1
+        cpi(k,m) = usp(n,m)/usp(n,nec)
+      end do
     end do
     !
-    ! Compute the TPG dP/dx and save to return_value
+    call compute_mixture_dcpdt(1,nt,cpi,gpsp(ib:ie,ntemp),dcpdt)
     !
-    dpdx = rho*t*valx - gm1*rho*t*dcpdt(n)*dtdx + dpdx_cpg
-    dpdy = rho*t*valy - gm1*rho*t*dcpdt(n)*dtdy + dpdy_cpg
-    dpdz = rho*t*valz - gm1*rho*t*dcpdt(n)*dtdz + dpdz_cpg
-    !
-    return_value(n,1) = dpdx
-    return_value(n,2) = dpdy
-    return_value(n,3) = dpdz
+    do k = 1,nt
+      n = ib + k - 1
+      !
+      rho  = usp(n,nec)
+      t    = gpsp(n,ntemp)
+      cp   = gpsp(n,ncp)
+      gamm = gpsp(n,ngamm)
+      gm1  = gamm - one
+      !
+      call compute_species_cp(t,cpi_pt)
+      !
+      dpdx_cpg = return_value(n,1)*gm1/gm1_cpg
+      dpdy_cpg = return_value(n,2)*gm1/gm1_cpg
+      dpdz_cpg = return_value(n,3)*gm1/gm1_cpg
+      !
+      dtdx = dpvdx(n,1,nee)
+      dtdy = dpvdx(n,2,nee)
+      dtdz = dpvdx(n,3,nee)
+      !
+      valx = zero
+      valy = zero
+      valz = zero
+      !
+      do m = 1,ncs
+        val = gamm*rspec(m) - gm1*cpi_pt(m)
+        valx = valx + val*dpvdx(n,1,m)
+        valy = valy + val*dpvdx(n,2,m)
+        valz = valz + val*dpvdx(n,3,m)
+      end do
+      !
+      dpdx = rho*t*valx - gm1*rho*t*dcpdt(k)*dtdx + dpdx_cpg
+      dpdy = rho*t*valy - gm1*rho*t*dcpdt(k)*dtdy + dpdy_cpg
+      dpdz = rho*t*valz - gm1*rho*t*dcpdt(k)*dtdz + dpdz_cpg
+      !
+      return_value(n,1) = dpdx
+      return_value(n,2) = dpdy
+      return_value(n,3) = dpdz
+      !
+    end do
     !
   end do
-  !
-  !$ACC END DATA
-  deallocate ( dcpdt )
-  deallocate ( cpi )
   !
 end subroutine pressure_gradient_tpg_v2_3d
 !
@@ -2648,96 +2416,74 @@ subroutine pressure_gradient_tpg_v2_2d(n1,n2,usp,gpsp,dpvdx,return_value)
   real(wp), intent(inout) :: return_value(:,:)
   !
   !.. Local Scalars ..
-  integer  :: n,m,np
+  integer  :: ib,ie,k,n,m,nt
   real(wp) :: gm1_cpg,dpdx_cpg,dpdy_cpg
   real(wp) :: rho,t,cp,gamm,gm1
   real(wp) :: valx,valy,val
   real(wp) :: dtdx,dtdy
   real(wp) :: dpdx,dpdy
   !
-  !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: dcpdt(:)
-  real(wp), allocatable :: cpi(:,:)
+  !.. Local Parameters ..
+  integer, parameter :: tile_sz = 128
+  !
+  !.. Local Arrays ..
+  real(wp) :: dcpdt(1:tile_sz)
+  real(wp) :: cpi(1:tile_sz,1:ncs)
+  real(wp) :: cpi_pt(1:ncs)
   !
 continue
   !
   gm1_cpg = gam - one
   !
-  np = size(usp,dim=1)
-  !
-  allocate ( cpi(1:np,1:ncs) )
-  allocate ( dcpdt(1:np) )
-  !$ACC DATA CREATE(cpi,dcpdt)
-  !
-  ! 1. Compute the species mass fractions which will be needed to compute
-  !    d(Cp)/dT.
-  !    NOTE: Temporarily store the species mass fractions in cpi
-  !
-  !$ACC PARALLEL LOOP COLLAPSE(2) PRESENT(usp,cpi)
-  do m = 1,ncs
-    do n = n1,n2
-      cpi(n,m) = usp(n,m)/usp(n,nec)
-    end do
-  end do
-  !
-  ! 2. Compute the derivative of the mixture Cp w-r-t temperature: d(Cp)/dT.
-  !    NOTE: The species mass fractions are temporarily being stored in cpi.
-  !
-  call compute_mixture_dcpdt(n1,n2,cpi,gpsp(:,ntemp),dcpdt)
-  !
-  ! 3. Compute the species Cp.
-  ! NOTE: cpi currently contains the species mass fractions. These are not
-  !       needed in compute_species_cp, so the species mass fractions in
-  !       cpi will simply be overwritten by the species Cp.
-  !
-  call compute_species_cp(n1,n2,gpsp(:,ntemp),cpi)
-  !
-  !$ACC PARALLEL LOOP PRESENT(usp,gpsp,dpvdx,cpi,dcpdt,rspec,return_value)
-  do n = n1,n2
+  do ib = n1,n2,tile_sz
     !
-    rho  = usp(n,nec)
-    t    = gpsp(n,ntemp)
-    cp   = gpsp(n,ncp)
-    gamm = gpsp(n,ngamm)
-    gm1  = gamm - one
+    ie = min(ib + tile_sz - 1, n2)
+    nt = ie - ib + 1
     !
-    ! Extract the previously computed CPG dP/dx and divide that by the
-    ! CPG value of (gamma-1) and multiply it by the TPG value of (gamma-1)
-    !
-    dpdx_cpg = return_value(n,1)*gm1/gm1_cpg
-    dpdy_cpg = return_value(n,2)*gm1/gm1_cpg
-    !
-    ! Extract the TPG dT/dx
-    !
-    dtdx = dpvdx(n,1,nee)
-    dtdy = dpvdx(n,2,nee)
-    !
-    ! Compute the contribution to the pressure gradient from the species
-    ! mass fractions gradients
-    !
-    valx = zero
-    valy = zero
-    !
-    !$ACC LOOP SEQ REDUCTION(+:valx,valy)
     do m = 1,ncs
-      val = gamm*rspec(m) - gm1*cpi(n,m)
-      valx = valx + val*dpvdx(n,1,m)
-      valy = valy + val*dpvdx(n,2,m)
+      do k = 1,nt
+        n = ib + k - 1
+        cpi(k,m) = usp(n,m)/usp(n,nec)
+      end do
     end do
     !
-    ! Compute the TPG dP/dx and save to return_value
+    call compute_mixture_dcpdt(1,nt,cpi,gpsp(ib:ie,ntemp),dcpdt)
     !
-    dpdx = rho*t*valx - gm1*rho*t*dcpdt(n)*dtdx + dpdx_cpg
-    dpdy = rho*t*valy - gm1*rho*t*dcpdt(n)*dtdy + dpdy_cpg
-    !
-    return_value(n,1) = dpdx
-    return_value(n,2) = dpdy
+    do k = 1,nt
+      n = ib + k - 1
+      !
+      rho  = usp(n,nec)
+      t    = gpsp(n,ntemp)
+      cp   = gpsp(n,ncp)
+      gamm = gpsp(n,ngamm)
+      gm1  = gamm - one
+      !
+      call compute_species_cp(t,cpi_pt)
+      !
+      dpdx_cpg = return_value(n,1)*gm1/gm1_cpg
+      dpdy_cpg = return_value(n,2)*gm1/gm1_cpg
+      !
+      dtdx = dpvdx(n,1,nee)
+      dtdy = dpvdx(n,2,nee)
+      !
+      valx = zero
+      valy = zero
+      !
+      do m = 1,ncs
+        val = gamm*rspec(m) - gm1*cpi_pt(m)
+        valx = valx + val*dpvdx(n,1,m)
+        valy = valy + val*dpvdx(n,2,m)
+      end do
+      !
+      dpdx = rho*t*valx - gm1*rho*t*dcpdt(k)*dtdx + dpdx_cpg
+      dpdy = rho*t*valy - gm1*rho*t*dcpdt(k)*dtdy + dpdy_cpg
+      !
+      return_value(n,1) = dpdx
+      return_value(n,2) = dpdy
+      !
+    end do
     !
   end do
-  !
-  !$ACC END DATA
-  deallocate ( dcpdt )
-  deallocate ( cpi )
   !
 end subroutine pressure_gradient_tpg_v2_2d
 !
@@ -2762,90 +2508,68 @@ subroutine pressure_gradient_tpg_v2_1d(n1,n2,usp,gpsp,dpvdx,return_value)
   real(wp), intent(inout) :: return_value(:,:)
   !
   !.. Local Scalars ..
-  integer  :: n,m,np
+  integer  :: ib,ie,k,n,m,nt
   real(wp) :: gm1_cpg,dpdx_cpg
   real(wp) :: rho,t,cp,gamm,gm1
   real(wp) :: valx,val
   real(wp) :: dtdx
   real(wp) :: dpdx
   !
-  !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: dcpdt(:)
-  real(wp), allocatable :: cpi(:,:)
+  !.. Local Parameters ..
+  integer, parameter :: tile_sz = 128
+  !
+  !.. Local Arrays ..
+  real(wp) :: dcpdt(1:tile_sz)
+  real(wp) :: cpi(1:tile_sz,1:ncs)
+  real(wp) :: cpi_pt(1:ncs)
   !
 continue
   !
   gm1_cpg = gam - one
   !
-  np = size(usp,dim=1)
-  !
-  allocate ( cpi(1:np,1:ncs) )
-  allocate ( dcpdt(1:np) )
-  !$ACC DATA CREATE(cpi,dcpdt)
-  !
-  ! 1. Compute the species mass fractions which will be needed to compute
-  !    d(Cp)/dT.
-  !    NOTE: Temporarily store the species mass fractions in cpi
-  !
-  !$ACC PARALLEL LOOP COLLAPSE(2) PRESENT(usp,cpi)
-  do m = 1,ncs
-    do n = n1,n2
-      cpi(n,m) = usp(n,m)/usp(n,nec)
-    end do
-  end do
-  !
-  ! 2. Compute the derivative of the mixture Cp w-r-t temperature: d(Cp)/dT.
-  !    NOTE: The species mass fractions are temporarily being stored in cpi.
-  !
-  call compute_mixture_dcpdt(n1,n2,cpi,gpsp(:,ntemp),dcpdt)
-  !
-  ! 3. Compute the species Cp.
-  ! NOTE: cpi currently contains the species mass fractions. These are not
-  !       needed in compute_species_cp, so the species mass fractions in
-  !       cpi will simply be overwritten by the species Cp.
-  !
-  call compute_species_cp(n1,n2,gpsp(:,ntemp),cpi)
-  !
-  !$ACC PARALLEL LOOP PRESENT(usp,gpsp,dpvdx,cpi,dcpdt,rspec,return_value)
-  do n = n1,n2
+  do ib = n1,n2,tile_sz
     !
-    rho  = usp(n,nec)
-    t    = gpsp(n,ntemp)
-    cp   = gpsp(n,ncp)
-    gamm = gpsp(n,ngamm)
-    gm1  = gamm - one
+    ie = min(ib + tile_sz - 1, n2)
+    nt = ie - ib + 1
     !
-    ! Extract the previously computed CPG dP/dx and divide that by the
-    ! CPG value of (gamma-1) and multiply it by the TPG value of (gamma-1)
-    !
-    dpdx_cpg = return_value(n,1)*gm1/gm1_cpg
-    !
-    ! Extract the TPG dT/dx
-    !
-    dtdx = dpvdx(n,1,nee)
-    !
-    ! Compute the contribution to the pressure gradient from the species
-    ! mass fractions gradients
-    !
-    valx = zero
-    !
-    !$ACC LOOP SEQ REDUCTION(+:valx)
     do m = 1,ncs
-      val = gamm*rspec(m) - gm1*cpi(n,m)
-      valx = valx + val*dpvdx(n,1,m)
+      do k = 1,nt
+        n = ib + k - 1
+        cpi(k,m) = usp(n,m)/usp(n,nec)
+      end do
     end do
     !
-    ! Compute the TPG dP/dx and save to return_value
+    call compute_mixture_dcpdt(1,nt,cpi,gpsp(ib:ie,ntemp),dcpdt)
     !
-    dpdx = rho*t*valx - gm1*rho*t*dcpdt(n)*dtdx + dpdx_cpg
-    !
-    return_value(n,1) = dpdx
+    do k = 1,nt
+      n = ib + k - 1
+      !
+      rho  = usp(n,nec)
+      t    = gpsp(n,ntemp)
+      cp   = gpsp(n,ncp)
+      gamm = gpsp(n,ngamm)
+      gm1  = gamm - one
+      !
+      call compute_species_cp(t,cpi_pt)
+      !
+      dpdx_cpg = return_value(n,1)*gm1/gm1_cpg
+      !
+      dtdx = dpvdx(n,1,nee)
+      !
+      valx = zero
+      !
+      do m = 1,ncs
+        val = gamm*rspec(m) - gm1*cpi_pt(m)
+        valx = valx + val*dpvdx(n,1,m)
+      end do
+      !
+      dpdx = rho*t*valx - gm1*rho*t*dcpdt(k)*dtdx + dpdx_cpg
+      !
+      return_value(n,1) = dpdx
+      !
+    end do
     !
   end do
-  !
-  !$ACC END DATA
-  deallocate ( dcpdt )
-  deallocate ( cpi )
   !
 end subroutine pressure_gradient_tpg_v2_1d
 !

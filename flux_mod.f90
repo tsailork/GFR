@@ -976,6 +976,7 @@ subroutine flux_gradient_at_solpts(iter,nst)
   use geomvar_mod, only : nr,n_solpts
   use geomvar_mod, only : using_quadrature
   use flowvar_mod, only : usp,gpsp,dusp
+  use ovar,        only : use_persistent_workspaces
   !
   !.. Formal Arguments ..
   integer, intent(in) :: iter,nst
@@ -984,8 +985,8 @@ subroutine flux_gradient_at_solpts(iter,nst)
   integer :: l,m,n
   !
   !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: ifluxes(:,:,:)
-  real(wp), allocatable :: vfluxes(:,:,:)
+  real(wp), save, allocatable :: ifluxes(:,:,:)
+  real(wp), save, allocatable :: vfluxes(:,:,:)
   !
   !. Local Saved Scalars ..
   integer, save :: idx = -1
@@ -999,8 +1000,8 @@ continue
   !
   call debug_timer(entering_procedure,pname)
   !
-  allocate ( ifluxes(1:n_solpts,1:nr,1:nq) )
-  allocate ( vfluxes(1:n_solpts,1:nr,1:nq) )
+  if (.not. allocated(ifluxes)) allocate ( ifluxes(1:n_solpts,1:nr,1:nq) )
+  if (.not. allocated(vfluxes)) allocate ( vfluxes(1:n_solpts,1:nr,1:nq) )
   !$ACC DATA CREATE(ifluxes,vfluxes)
   !
   if (using_quadrature) then
@@ -1020,8 +1021,10 @@ continue
   call add_flux_correction(ifluxes)
   !
   !$ACC END DATA
-  deallocate ( vfluxes )
-  deallocate ( ifluxes )
+  if (.not. use_persistent_workspaces) then
+    deallocate ( vfluxes )
+    deallocate ( ifluxes )
+  end if
   !
   call debug_timer(leaving_procedure,pname)
   !

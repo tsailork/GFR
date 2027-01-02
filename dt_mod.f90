@@ -6,6 +6,7 @@ module dt_mod
                     pure_global_debug_timer => pure_debug_timer
   use eqn_idx_mod, only : nec,nmx,nmy,nmz,nmb,nme
   use eqn_idx_mod, only : ncs,npres,nvisc,ngamm
+  use ovar,        only : use_persistent_workspaces
   use timer_mod, only : solver_timer
   !
   implicit none
@@ -40,7 +41,7 @@ subroutine get_dtsp(dtmin,final_timestep_from_stop_request,skip_updates)
   logical(lk) :: update_dt_values
   !
   !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: dt_sp(:)
+  real(wp), save, allocatable :: dt_sp(:)
   !
   !. Local Saved Scalars ..
   integer, save :: idx = -1
@@ -59,7 +60,7 @@ continue
     update_dt_values = (.not. skip_updates)
   end if
   !
-  allocate ( dt_sp(1:n_solpts) )
+  if (.not. allocated(dt_sp)) allocate ( dt_sp(1:n_solpts) )
   !$ACC DATA CREATE(dt_sp)
   !
   if (Timestep_Type == Constant_Timestep) then
@@ -135,7 +136,7 @@ continue
   end if
   !
   !$ACC END DATA
-  deallocate ( dt_sp )
+  if (.not. use_persistent_workspaces) deallocate ( dt_sp )
   !
   call debug_timer(leaving_procedure,pname)
   !
@@ -285,12 +286,14 @@ subroutine get_cell_global_timestep(dtmin,dt_sp)
   real(wp) :: dtr,hr,rcl
   !
   !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: viscl(:)
-  real(wp), allocatable :: viscr(:)
-  real(wp), allocatable :: eigni(:,:)
-  real(wp), allocatable :: psq(:,:)
-  real(wp), allocatable :: dt_fp(:,:)
-  real(wp), allocatable :: dt_cell(:)
+  real(wp), save, allocatable :: viscl(:)
+  real(wp), save, allocatable :: viscr(:)
+  real(wp), save, allocatable :: eigni(:,:)
+  real(wp), save, allocatable :: psq(:,:)
+  real(wp), save, allocatable :: dt_fp(:,:)
+  real(wp), save, allocatable :: dt_cell(:)
+  !
+  logical(lk), save :: psq_initialized = fals
   !
   integer, parameter :: make_p_plus_one = 0
  !integer, parameter :: make_p_plus_one = 1
@@ -301,11 +304,11 @@ continue
   !
   call debug_timer(entering_procedure,pname)
   !
-  allocate ( viscl(1:n_flxpts) )
-  allocate ( viscr(1:n_flxpts) )
-  allocate ( psq(1:n_flxpts,1:2) )
-  allocate ( eigni(1:n_flxpts,1:2) )
-  allocate ( dt_fp(1:n_flxpts,1:2) )
+  if (.not. allocated(viscl)) allocate ( viscl(1:n_flxpts) )
+  if (.not. allocated(viscr)) allocate ( viscr(1:n_flxpts) )
+  if (.not. allocated(psq))   allocate ( psq(1:n_flxpts,1:2) )
+  if (.not. allocated(eigni)) allocate ( eigni(1:n_flxpts,1:2) )
+  if (.not. allocated(dt_fp)) allocate ( dt_fp(1:n_flxpts,1:2) )
   !
   !$ACC DATA CREATE(viscl,viscr,eigni,psq,dt_fp)
   !
@@ -335,53 +338,59 @@ continue
   !
   dtmin = huge(zero)
   !
-  !$ACC PARALLEL LOOP GANG VECTOR_LENGTH(32) &
-  !$ACC&                   PRESENT(face,cell,psq)
-  do nf = 1,nfbnd
+  if (.not. psq_initialized) then
     !
-    f1 = face(nf)%beg_fp
-    f2 = face(nf)%end_fp
-    !
-    left_cell  = face(nf)%left%cell
-    left_geom  = cell(left_cell)%geom
-    left_order = cell(left_cell)%order
-    !
-    lcl = cl(left_geom)
-    !
-    !$ACC LOOP VECTOR
-    do kf = f1,f2
-      psq(kf,1) = lcl * real( (left_order+make_p_plus_one)**2 , kind=wp )
-      psq(kf,2) = lcl * real( (left_order+make_p_plus_one)**2 , kind=wp )
+    !$ACC PARALLEL LOOP GANG VECTOR_LENGTH(32) &
+    !$ACC&                   PRESENT(face,cell,psq)
+    do nf = 1,nfbnd
+      !
+      f1 = face(nf)%beg_fp
+      f2 = face(nf)%end_fp
+      !
+      left_cell  = face(nf)%left%cell
+      left_geom  = cell(left_cell)%geom
+      left_order = cell(left_cell)%order
+      !
+      lcl = cl(left_geom)
+      !
+      !$ACC LOOP VECTOR
+      do kf = f1,f2
+        psq(kf,1) = lcl * real( (left_order+make_p_plus_one)**2 , kind=wp )
+        psq(kf,2) = lcl * real( (left_order+make_p_plus_one)**2 , kind=wp )
+      end do
+      !
     end do
     !
-  end do
-  !
-  !$ACC PARALLEL LOOP GANG VECTOR_LENGTH(32) &
-  !$ACC&                   PRESENT(face,cell,psq)
-  do nf = nfbnd+1,nface
-    !
-    f1 = face(nf)%beg_fp
-    f2 = face(nf)%end_fp
-    !
-    left_cell  = face(nf)%left%cell
-    right_cell = face(nf)%right%cell
-    !
-    left_geom  = cell(left_cell)%geom
-    left_order = cell(left_cell)%order
-    !
-    right_geom  = cell(right_cell)%geom
-    right_order = cell(right_cell)%order
-    !
-    lcl = cl(left_geom)
-    rcl = cl(right_geom)
-    !
-    !$ACC LOOP VECTOR
-    do kf = f1,f2
-      psq(kf,1) = lcl * real( (left_order +make_p_plus_one)**2 , kind=wp )
-      psq(kf,2) = rcl * real( (right_order+make_p_plus_one)**2 , kind=wp )
+    !$ACC PARALLEL LOOP GANG VECTOR_LENGTH(32) &
+    !$ACC&                   PRESENT(face,cell,psq)
+    do nf = nfbnd+1,nface
+      !
+      f1 = face(nf)%beg_fp
+      f2 = face(nf)%end_fp
+      !
+      left_cell  = face(nf)%left%cell
+      right_cell = face(nf)%right%cell
+      !
+      left_geom  = cell(left_cell)%geom
+      left_order = cell(left_cell)%order
+      !
+      right_geom  = cell(right_cell)%geom
+      right_order = cell(right_cell)%order
+      !
+      lcl = cl(left_geom)
+      rcl = cl(right_geom)
+      !
+      !$ACC LOOP VECTOR
+      do kf = f1,f2
+        psq(kf,1) = lcl * real( (left_order +make_p_plus_one)**2 , kind=wp )
+        psq(kf,2) = rcl * real( (right_order+make_p_plus_one)**2 , kind=wp )
+      end do
+      !
     end do
     !
-  end do
+    psq_initialized = true
+    !
+  end if
   !
   !$ACC PARALLEL LOOP REDUCTION(min:dtmin) &
   !$ACC&              PRESENT(facejac,eigni,viscl,psq,dt_fp)
@@ -439,7 +448,8 @@ continue
   end do
   !
   if (allocated(dt_save)) then
-    dt_cell = init_array(ncell,huge(zero)) ! F2003 AUTO-REALLOC
+    if (.not. allocated(dt_cell)) allocate ( dt_cell(1:ncell) )
+    dt_cell(1:ncell) = huge(zero)
     do nf = 1,nfbnd
       f1 = face(nf)%beg_fp
       f2 = face(nf)%end_fp
@@ -462,7 +472,7 @@ continue
       n2 = cell(nc)%end_sp
       dt_save(n1:n2) = dt_cell(nc)
     end do
-    deallocate ( dt_cell )
+    if (.not. use_persistent_workspaces) deallocate ( dt_cell )
   end if
   !
   ! Get the minimum timestep across all processors
@@ -482,11 +492,14 @@ continue
   end do
   !
   !$ACC END DATA
-  deallocate ( psq )
-  deallocate ( eigni )
-  deallocate ( viscr )
-  deallocate ( viscl )
-  deallocate ( dt_fp )
+  if (.not. use_persistent_workspaces) then
+    deallocate ( psq )
+    psq_initialized = fals
+    deallocate ( eigni )
+    deallocate ( viscr )
+    deallocate ( viscl )
+    deallocate ( dt_fp )
+  end if
   !
   call debug_timer(leaving_procedure,pname)
   !
@@ -522,10 +535,10 @@ subroutine get_cell_local_timestep(dtmin,dt_sp)
   real(wp) :: dtr,hr,psqr
   !
   !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: viscl(:)
-  real(wp), allocatable :: viscr(:)
-  real(wp), allocatable :: dt_cell(:)
-  real(wp), allocatable :: eigni(:,:)
+  real(wp), save, allocatable :: viscl(:)
+  real(wp), save, allocatable :: viscr(:)
+  real(wp), save, allocatable :: dt_cell(:)
+  real(wp), save, allocatable :: eigni(:,:)
   !
   integer, parameter :: make_p_plus_one = 0
  !integer, parameter :: make_p_plus_one = 1
@@ -536,10 +549,10 @@ continue
   !
   call debug_timer(entering_procedure,pname)
   !
-  allocate ( viscl(1:n_flxpts) )
-  allocate ( viscr(1:n_flxpts) )
-  allocate ( dt_cell(1:ncell) )
-  allocate ( eigni(1:n_flxpts,1:2) )
+  if (.not. allocated(viscl))   allocate ( viscl(1:n_flxpts) )
+  if (.not. allocated(viscr))   allocate ( viscr(1:n_flxpts) )
+  if (.not. allocated(dt_cell)) allocate ( dt_cell(1:ncell) )
+  if (.not. allocated(eigni))   allocate ( eigni(1:n_flxpts,1:2) )
   !
   !$ACC DATA CREATE(viscl,viscr,eigni,dt_cell)
   !
@@ -679,10 +692,12 @@ continue
   end do
   !
   !$ACC END DATA
-  deallocate ( eigni )
-  deallocate ( dt_cell )
-  deallocate ( viscr )
-  deallocate ( viscl )
+  if (.not. use_persistent_workspaces) then
+    deallocate ( eigni )
+    deallocate ( dt_cell )
+    deallocate ( viscr )
+    deallocate ( viscl )
+  end if
   !
   ! Get the minimum timestep across all processors
   !
@@ -1022,7 +1037,7 @@ subroutine get_point_global_timestep(dtmin,dt_sp)
   real(wp) :: x,y,z,x_r,y_r,z_r
   !
   !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: aspd(:)
+  real(wp), save, allocatable :: aspd(:)
   !
   !.. Local Parameters ..
   character(len=*), parameter :: pname = "get_point_global_timestep"
@@ -1034,7 +1049,7 @@ continue
   !
   call debug_timer(entering_procedure,pname)
   !
-  allocate ( aspd(1:n_solpts) )
+  if (.not. allocated(aspd)) allocate ( aspd(1:n_solpts) )
   !$ACC DATA CREATE(aspd)
   !
   call moving_ref_frame%get_rotation(x_r,y_r,z_r)
@@ -1144,7 +1159,7 @@ continue
   end if
   !
   !$ACC END DATA
-  deallocate ( aspd )
+  if (.not. use_persistent_workspaces) deallocate ( aspd )
   !
   ! Get the minimum timestep across all processors
   !
@@ -1190,7 +1205,7 @@ subroutine get_point_local_timestep(dtmin,dt_sp)
   real(wp) :: x,y,z,x_r,y_r,z_r
   !
   !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: aspd(:)
+  real(wp), save, allocatable :: aspd(:)
   !
   !.. Local Parameters ..
   character(len=*), parameter :: pname = "get_point_local_timestep"
@@ -1202,7 +1217,7 @@ continue
   !
   call debug_timer(entering_procedure,pname)
   !
-  allocate ( aspd(1:n_solpts) )
+  if (.not. allocated(aspd)) allocate ( aspd(1:n_solpts) )
   !$ACC DATA CREATE(aspd)
   !
   call moving_ref_frame%get_rotation(x_r,y_r,z_r)
@@ -1312,7 +1327,7 @@ continue
   end if
   !
   !$ACC END DATA
-  deallocate ( aspd )
+  if (.not. use_persistent_workspaces) deallocate ( aspd )
   !
   ! Get the minimum timestep across all processors
   !

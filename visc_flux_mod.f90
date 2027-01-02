@@ -4,6 +4,7 @@ module visc_flux_mod
   use module_kind_types
   use eqn_idx_mod, only : nec,nmx,nmy,nmz,nmb,nme,nee,nq
   use eqn_idx_mod, only : ncs,ntemp,nvisc,ncond,ng
+  use ovar,        only : use_persistent_workspaces
   use timer_mod, only : solver_timer
   !
   implicit none
@@ -70,9 +71,9 @@ end subroutine visc_flx_cv_gpu
 !
 !###############################################################################
 !
-#ifndef DISABLE_PURE
-pure &
-#endif
+!#ifndef DISABLE_PURE
+!pure &
+!#endif
 subroutine visc_flx_cv_gpu_3d(n1,n2,cv,gp,dcvdx,return_value)
   !
   !.. Use Statements ..
@@ -100,14 +101,19 @@ subroutine visc_flx_cv_gpu_3d(n1,n2,cv,gp,dcvdx,return_value)
   real(wp) :: schmidt_lam_inv
   !
   !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: hsi(:,:)
-  real(wp), allocatable :: dpvdx(:,:,:)
+  real(wp), save, allocatable :: hsi(:,:)
+  real(wp), save, allocatable :: dpvdx(:,:,:)
   !
 continue
   !
   np = size(return_value,dim=1)
   !
-  allocate ( dpvdx(1:np,1:3,1:nq) )
+  if (.not. allocated(dpvdx)) then
+    allocate ( dpvdx(1:np,1:3,1:nq) )
+  else if (size(dpvdx,dim=1) < np) then
+    deallocate ( dpvdx )
+    allocate ( dpvdx(1:np,1:3,1:nq) )
+  end if
   !$ACC ENTER DATA CREATE(dpvdx)
   !
   ! Compute the gradients of the primitive variables
@@ -182,7 +188,12 @@ continue
   !
   if (ncs > 0) then
     !
-    allocate ( hsi(1:np,1:ncs) )
+    if (.not. allocated(hsi)) then
+      allocate ( hsi(1:np,1:ncs) )
+    else if (size(hsi,dim=1) < np) then
+      deallocate ( hsi )
+      allocate ( hsi(1:np,1:ncs) )
+    end if
     !$ACC ENTER DATA CREATE(hsi)
     !
     call compute_species_enthalpy(n1,n2,gp(:,ntemp),hsi)
@@ -214,12 +225,12 @@ continue
     end do
     !
     !$ACC EXIT DATA DELETE(hsi)
-    deallocate ( hsi )
+    if (.not. use_persistent_workspaces) deallocate ( hsi )
     !
   end if
   !
   !$ACC EXIT DATA DELETE(dpvdx)
-  deallocate ( dpvdx )
+  if (.not. use_persistent_workspaces) deallocate ( dpvdx )
   !
 end subroutine visc_flx_cv_gpu_3d
 !
@@ -255,15 +266,20 @@ subroutine visc_flx_cv_gpu_2d(n1,n2,cv,gp,dcvdx,return_value,output_visc_fluxes)
   real(wp) :: schmidt_lam_inv
   !
   !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: hsi(:,:)
-  real(wp), allocatable :: dpvdx(:,:,:)
-  real(wp), allocatable :: mixture_flux(:,:)
+  real(wp), save, allocatable :: hsi(:,:)
+  real(wp), save, allocatable :: dpvdx(:,:,:)
+  real(wp), save, allocatable :: mixture_flux(:,:)
   !
 continue
   !
   np = size(return_value,dim=1)
   !
-  allocate ( dpvdx(1:np,1:2,1:nq) )
+  if (.not. allocated(dpvdx)) then
+    allocate ( dpvdx(1:np,1:2,1:nq) )
+  else if (size(dpvdx,dim=1) < np) then
+    deallocate ( dpvdx )
+    allocate ( dpvdx(1:np,1:2,1:nq) )
+  end if
   !$ACC ENTER DATA CREATE(dpvdx)
   !
   ! Compute the gradients of the primitive variables
@@ -339,9 +355,20 @@ continue
   !
   if (ncs > 0) then
     !
-    allocate ( mixture_flux(1:np,1:2) , source=zero )
+    if (.not. allocated(mixture_flux)) then
+      allocate ( mixture_flux(1:np,1:2) )
+    else if (size(mixture_flux,dim=1) < np) then
+      deallocate ( mixture_flux )
+      allocate ( mixture_flux(1:np,1:2) )
+    end if
+    mixture_flux(n1:n2,1:2) = zero
     !$ACC ENTER DATA CREATE(mixture_flux)
-    allocate ( hsi(1:np,1:ncs) )
+    if (.not. allocated(hsi)) then
+      allocate ( hsi(1:np,1:ncs) )
+    else if (size(hsi,dim=1) < np) then
+      deallocate ( hsi )
+      allocate ( hsi(1:np,1:ncs) )
+    end if
     !$ACC ENTER DATA CREATE(hsi)
     !
     call compute_species_enthalpy(n1,n2,gp(:,ntemp),hsi)
@@ -373,7 +400,7 @@ continue
     end do
     !
     !$ACC EXIT DATA DELETE(hsi)
-    deallocate ( hsi )
+    if (.not. use_persistent_workspaces) deallocate ( hsi )
     !
     if (present(output_visc_fluxes)) then
       if (output_visc_fluxes) then
@@ -406,20 +433,20 @@ continue
     end do
     !
     !$ACC EXIT DATA DELETE(mixture_flux)
-    deallocate ( mixture_flux )
+    if (.not. use_persistent_workspaces) deallocate ( mixture_flux )
     !
   end if
   !
   !$ACC EXIT DATA DELETE(dpvdx)
-  deallocate ( dpvdx )
+  if (.not. use_persistent_workspaces) deallocate ( dpvdx )
   !
 end subroutine visc_flx_cv_gpu_2d
 !
 !###############################################################################
 !
-#ifndef DISABLE_PURE
-pure &
-#endif
+!#ifndef DISABLE_PURE
+!pure &
+!#endif
 subroutine visc_flx_cv_gpu_1d(n1,n2,cv,gp,dcvdx,return_value)
   !
   !.. Use Statements ..
@@ -440,14 +467,19 @@ subroutine visc_flx_cv_gpu_1d(n1,n2,cv,gp,dcvdx,return_value)
   real(wp) :: schmidt_lam_inv
   !
   !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: hsi(:,:)
-  real(wp), allocatable :: dpvdx(:,:,:)
+  real(wp), save, allocatable :: hsi(:,:)
+  real(wp), save, allocatable :: dpvdx(:,:,:)
   !
 continue
   !
   np = size(return_value,dim=1)
   !
-  allocate ( dpvdx(1:np,1:1,1:nq) )
+  if (.not. allocated(dpvdx)) then
+    allocate ( dpvdx(1:np,1:1,1:nq) )
+  else if (size(dpvdx,dim=1) < np) then
+    deallocate ( dpvdx )
+    allocate ( dpvdx(1:np,1:1,1:nq) )
+  end if
   !$ACC ENTER DATA CREATE(dpvdx)
   !
   ! Get the gradients of the primitive variables using the
@@ -479,7 +511,12 @@ continue
   !
   if (ncs > 0) then
     !
-    allocate ( hsi(1:np,1:ncs) )
+    if (.not. allocated(hsi)) then
+      allocate ( hsi(1:np,1:ncs) )
+    else if (size(hsi,dim=1) < np) then
+      deallocate ( hsi )
+      allocate ( hsi(1:np,1:ncs) )
+    end if
     !$ACC ENTER DATA CREATE(hsi)
     !
     call compute_species_enthalpy(n1,n2,gp(:,ntemp),hsi)
@@ -502,12 +539,12 @@ continue
     end do
     !
     !$ACC EXIT DATA DELETE(hsi)
-    deallocate ( hsi )
+    if (.not. use_persistent_workspaces) deallocate ( hsi )
     !
   end if
   !
   !$ACC EXIT DATA DELETE(dpvdx)
-  deallocate ( dpvdx )
+  if (.not. use_persistent_workspaces) deallocate ( dpvdx )
   !
 end subroutine visc_flx_cv_gpu_1d
 !
@@ -1003,9 +1040,9 @@ end subroutine common_vflx_ave_fluxes_gpu
 !
 !###############################################################################
 !
-#ifndef DISABLE_PURE
-pure &
-#endif
+!#ifndef DISABLE_PURE
+!pure &
+!#endif
 subroutine common_vflx_ave_fluxes_gpu_3d(n1,n2,facenrm,face_cv,face_gp, &
                                               face_dcvdx,return_value)
   !
@@ -1031,15 +1068,21 @@ subroutine common_vflx_ave_fluxes_gpu_3d(n1,n2,facenrm,face_cv,face_gp, &
   real(wp) :: vflx_x,vflx_y,vflx_z
   !
   !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: lvflx(:,:,:)
-  real(wp), allocatable :: rvflx(:,:,:)
+  real(wp), save, allocatable :: lvflx(:,:,:)
+  real(wp), save, allocatable :: rvflx(:,:,:)
   !
 continue
   !
   np = size(face_dcvdx,dim=1)
   !
-  allocate ( lvflx(1:np,1:3,1:nq) )
-  allocate ( rvflx(1:np,1:3,1:nq) )
+  if (.not. allocated(lvflx)) then
+    allocate ( lvflx(1:np,1:3,1:nq) )
+    allocate ( rvflx(1:np,1:3,1:nq) )
+  else if (size(lvflx,dim=1) < np) then
+    deallocate ( lvflx , rvflx )
+    allocate ( lvflx(1:np,1:3,1:nq) )
+    allocate ( rvflx(1:np,1:3,1:nq) )
+  end if
   !
   !$ACC DATA CREATE(lvflx,rvflx)
   !
@@ -1116,8 +1159,10 @@ continue
   end do
   !
   !$ACC END DATA
-  deallocate ( rvflx )
-  deallocate ( lvflx )
+  if (.not. use_persistent_workspaces) then
+    deallocate ( rvflx )
+    deallocate ( lvflx )
+  end if
   !
 end subroutine common_vflx_ave_fluxes_gpu_3d
 !
@@ -1151,15 +1196,21 @@ subroutine common_vflx_ave_fluxes_gpu_2d(n1,n2,facenrm,face_cv,face_gp, &
   real(wp) :: vflx_x,vflx_y
   !
   !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: lvflx(:,:,:)
-  real(wp), allocatable :: rvflx(:,:,:)
+  real(wp), save, allocatable :: lvflx(:,:,:)
+  real(wp), save, allocatable :: rvflx(:,:,:)
   !
 continue
   !
   np = size(face_dcvdx,dim=1)
   !
-  allocate ( lvflx(1:np,1:2,1:nq) )
-  allocate ( rvflx(1:np,1:2,1:nq) )
+  if (.not. allocated(lvflx)) then
+    allocate ( lvflx(1:np,1:2,1:nq) )
+    allocate ( rvflx(1:np,1:2,1:nq) )
+  else if (size(lvflx,dim=1) < np) then
+    deallocate ( lvflx , rvflx )
+    allocate ( lvflx(1:np,1:2,1:nq) )
+    allocate ( rvflx(1:np,1:2,1:nq) )
+  end if
   !
   !$ACC DATA CREATE(lvflx,rvflx)
   !
@@ -1230,16 +1281,18 @@ continue
   end do
   !
   !$ACC END DATA
-  deallocate ( rvflx )
-  deallocate ( lvflx )
+  if (.not. use_persistent_workspaces) then
+    deallocate ( rvflx )
+    deallocate ( lvflx )
+  end if
   !
 end subroutine common_vflx_ave_fluxes_gpu_2d
 !
 !###############################################################################
 !
-#ifndef DISABLE_PURE
-pure &
-#endif
+!#ifndef DISABLE_PURE
+!pure &
+!#endif
 subroutine common_vflx_ave_fluxes_gpu_1d(n1,n2,facenrm,face_cv,face_gp, &
                                               face_dcvdx,return_value)
   !
@@ -1260,15 +1313,21 @@ subroutine common_vflx_ave_fluxes_gpu_1d(n1,n2,facenrm,face_cv,face_gp, &
   real(wp) :: vjump,penalty,vflux,vflx_x
   !
   !.. Local Allocatable Arrays ..
-  real(wp), allocatable :: lvflx(:,:,:)
-  real(wp), allocatable :: rvflx(:,:,:)
+  real(wp), save, allocatable :: lvflx(:,:,:)
+  real(wp), save, allocatable :: rvflx(:,:,:)
   !
 continue
   !
   np = size(face_dcvdx,dim=1)
   !
-  allocate ( lvflx(1:np,1:1,1:nq) )
-  allocate ( rvflx(1:np,1:1,1:nq) )
+  if (.not. allocated(lvflx)) then
+    allocate ( lvflx(1:np,1:1,1:nq) )
+    allocate ( rvflx(1:np,1:1,1:nq) )
+  else if (size(lvflx,dim=1) < np) then
+    deallocate ( lvflx , rvflx )
+    allocate ( lvflx(1:np,1:1,1:nq) )
+    allocate ( rvflx(1:np,1:1,1:nq) )
+  end if
   !
   !$ACC DATA CREATE(lvflx,rvflx)
   !
@@ -1331,8 +1390,10 @@ continue
   end do
   !
   !$ACC END DATA
-  deallocate ( rvflx )
-  deallocate ( lvflx )
+  if (.not. use_persistent_workspaces) then
+    deallocate ( rvflx )
+    deallocate ( lvflx )
+  end if
   !
 end subroutine common_vflx_ave_fluxes_gpu_1d
 !
