@@ -66,6 +66,7 @@ module nml_0001_mod
   use ovar, only : combine_common_flux_projections
   use ovar, only : flux_divergence
   use ovar, only : correction_function
+  use ovar, only : persistent_workspaces
   use ovar, only : Runge_Kutta_Scheme
   use ovar, only : num_rk_stages
   use ovar, only : invs_flux_method
@@ -1034,7 +1035,8 @@ subroutine ionml_input()
                      interpto_projection_order, interpto_quadrature_order, &
                      interpto_output_order, interpto_error_order
   ! BASE FR OPTIONS
-  namelist / input / solution_order, flux_divergence, correction_function
+  namelist / input / solution_order, flux_divergence, correction_function, &
+                     persistent_workspaces
   ! LOCATION OF SOLUTION, FLUX, AND TRIANGULAR POINTS
   namelist / input / loc_solution_pts, loc_flux_pts, loc_triangle_pts, &
                      loc_tetrahedra_pts
@@ -1436,6 +1438,8 @@ continue
                 flux_divergence                   , LagrangePolynomial      )
       call set('Correction_Function              ',                         &
                 correction_function               , Correction_gDG          )
+      call set('Persistent_Workspaces            ',                         &
+                persistent_workspaces             ,-1                       )
       !}}}
 !{{{  ! LOCATION OF SOLUTION, FLUX, AND TRIANGULAR POINTS
       call set('Loc_Solution_Pts                 ',                         &

@@ -887,6 +887,8 @@ continue
     call write_restart_file(itcur)
   end if
   !
+  call resolve_persistent_workspaces()
+  !
   call write_iter_header(output_header=true)
   !
 #ifndef DEBUG_ON
@@ -3208,6 +3210,162 @@ continue
   !
 end subroutine report_memory_usage
 !
+!###############################################################################
+!###############################################################################
+!###############################################################################
+!
+subroutine resolve_persistent_workspaces()
+  !
+  ! Estimate total per-rank and per-node memory footprint of persistent core
+  ! solver workspaces (flux_mod, visc_flux_mod, dt_mod, upwind_flux_mod) and
+  ! resolve use_persistent_workspaces:
+  !   persistent_workspaces == 0  -> OFF (free after every stage)
+  !   persistent_workspaces == 1  -> ON  (always retain across stages)
+  !   persistent_workspaces == -1 -> AUTO: enable iff node workspace footprint
+  !                                  <= 25% of remaining node MemAvailable on
+  !                                  every compute node.
+  !
+  use ovar,        only : persistent_workspaces, use_persistent_workspaces
+  use ovar,        only : governing_equations
+  use eqn_idx_mod, only : nq, ng, ncs, nmb, nme
+  use geomvar_mod, only : n_solpts, n_flxpts, ncell
+#ifdef USE_MPI_F08
+  use mpi_f08,     only : MPI_LOGICAL, MPI_LAND, MPI_SUM, MPI_MAX, MPI_MIN
+#else
+  use mpi,         only : MPI_LOGICAL, MPI_LAND, MPI_SUM, MPI_MAX, MPI_MIN
+#endif
+  !
+  !.. Local Scalars ..
+  integer            :: nr, io_mem, ios, idx_kb
+  integer(int_mpi)   :: ierr_mpi
+  real(wp)           :: elem_bytes, rank_bytes, node_bytes
+  real(wp)           :: mem_avail_kb, node_mem_avail, max_rank_mb
+  real(wp)           :: max_node_gb, min_avail_gb, max_pct
+  logical(ldk)       :: node_safe, all_nodes_safe
+  character(len=256) :: line_buf
+  character(len=8)   :: mode_str, state_str
+  !
+  real(wp), parameter :: mem_safety_fraction = 0.25_wp
+  real(wp), parameter :: bytes_to_mb = 1.0_wp / (1024.0_wp * 1024.0_wp)
+  real(wp), parameter :: bytes_to_gb = 1.0_wp / (1024.0_wp * 1024.0_wp * 1024.0_wp)
+  !
+continue
+  !
+  nr = max(1, nme - nmb + 1)
+  elem_bytes = real(storage_size(zero) / 8, kind=wp)
+  !
+  ! Exact per-rank persistent workspace estimate across core solver modules:
+  !   flux_mod:        ifluxes(n_solpts,nr,nq) + vfluxes(n_solpts,nr,nq)
+  !   dt_mod:          dt_sp(n_solpts) + viscl/r(n_flxpts) + psq/eigni/dt_fp(n_flxpts,2)
+  !                    + dt_cell(ncell) + aspd(n_solpts)
+  !   upwind_flux_mod: lflux(n_flxpts) + rflux(n_flxpts)
+  !   visc_flux_mod:   dpvdx(n_flxpts,nr,nq) + lvflx/rvflx(n_flxpts,nr,nq)
+  !                    + hsi(n_flxpts,ncs) [+ mixture_flux(n_flxpts,2) in 2D]
+  rank_bytes = elem_bytes * ( &
+      two * real(n_solpts,wp) * real(nr,wp) * real(nq,wp) &
+    + two * real(n_solpts,wp) &
+    + ten * real(n_flxpts,wp) &
+    + real(ncell,wp) )
+  if (governing_equations == NavierStokes_Eqns) then
+    rank_bytes = rank_bytes + elem_bytes * ( &
+        three * real(n_flxpts,wp) * real(nr,wp) * real(nq,wp) &
+      + real(n_flxpts,wp) * real(ncs,wp) )
+    if (nr == 2 .and. ncs > 0) then
+      rank_bytes = rank_bytes + elem_bytes * two * real(n_flxpts,wp)
+    end if
+  end if
+  !
+  ! Sum workspace footprint across all MPI ranks sharing this compute node
+  if (ncpu > 1) then
+    call mpi_allreduce(rank_bytes, node_bytes, 1_int_mpi, &
+                       mpi_flttyp, MPI_SUM, my_host_comm, ierr_mpi)
+  else
+    node_bytes = rank_bytes
+  end if
+  !
+  ! Read remaining MemAvailable from Linux /proc/meminfo on each node root
+  node_mem_avail = -one
+  if (my_host_rank == host_root) then
+    open (newunit=io_mem, file='/proc/meminfo', status='old', action='read', iostat=ios)
+    if (ios == 0) then
+      do
+        read (io_mem, '(a)', iostat=ios) line_buf
+        if (ios /= 0) exit
+        if (index(line_buf, 'MemAvailable:') == 1) then
+          idx_kb = index(line_buf, ':')
+          read (line_buf(idx_kb+1:), *, iostat=ios) mem_avail_kb
+          if (ios == 0) node_mem_avail = mem_avail_kb * 1024.0_wp
+          exit
+        end if
+      end do
+      close (io_mem)
+    end if
+  end if
+  if (ncpu > 1) then
+    call mpi_bcast(node_mem_avail, 1_int_mpi, mpi_flttyp, &
+                   host_root, my_host_comm, ierr_mpi)
+  end if
+  !
+  node_safe = (node_mem_avail > zero) .and. &
+              (node_bytes <= mem_safety_fraction * node_mem_avail)
+  if (ncpu > 1) then
+    call mpi_allreduce(node_safe, all_nodes_safe, 1_int_mpi, &
+                       MPI_LOGICAL, MPI_LAND, MPI_COMM_WORLD, ierr_mpi)
+    call mpi_allreduce(rank_bytes, max_rank_mb, 1_int_mpi, &
+                       mpi_flttyp, MPI_MAX, MPI_COMM_WORLD, ierr_mpi)
+    call mpi_allreduce(node_bytes, max_node_gb, 1_int_mpi, &
+                       mpi_flttyp, MPI_MAX, MPI_COMM_WORLD, ierr_mpi)
+    call mpi_allreduce(node_mem_avail, min_avail_gb, 1_int_mpi, &
+                       mpi_flttyp, MPI_MIN, MPI_COMM_WORLD, ierr_mpi)
+  else
+    all_nodes_safe = node_safe
+    max_rank_mb    = rank_bytes
+    max_node_gb    = node_bytes
+    min_avail_gb   = node_mem_avail
+  end if
+  !
+  max_rank_mb  = max_rank_mb  * bytes_to_mb
+  max_node_gb  = max_node_gb  * bytes_to_gb
+  min_avail_gb = min_avail_gb * bytes_to_gb
+  if (min_avail_gb > zero) then
+    max_pct = 100.0_wp * max_node_gb / min_avail_gb
+  else
+    max_pct = -one
+  end if
+  !
+  if (persistent_workspaces == 0) then
+    use_persistent_workspaces = fals
+    mode_str = "OFF"
+  else if (persistent_workspaces > 0) then
+    use_persistent_workspaces = true
+    mode_str = "ON"
+  else
+    use_persistent_workspaces = logical(all_nodes_safe, kind=lk)
+    mode_str = "AUTO"
+  end if
+  !
+  state_str = merge("ENABLED ", "DISABLED", use_persistent_workspaces)
+  !
+  if (mypnum == glb_root) then
+    if (min_avail_gb > zero) then
+      write (iout,10) trim(mode_str), trim(state_str), &
+                      max_rank_mb, max_node_gb, min_avail_gb, max_pct
+    else
+      write (iout,11) trim(mode_str), trim(state_str), &
+                      max_rank_mb, max_node_gb
+    end if
+  end if
+  !
+  10 format (/,2x,"Persistent solver workspaces [",a,"]: ",a, &
+             " (est. ",f8.2," MB/rank, ",f6.3," GB/node vs ",f6.2, &
+             " GB MemAvailable [",f5.1,"%])",/)
+  11 format (/,2x,"Persistent solver workspaces [",a,"]: ",a, &
+             " (est. ",f8.2," MB/rank, ",f6.3," GB/node; /proc/meminfo unavailable)",/)
+  !
+end subroutine resolve_persistent_workspaces
+!
+!###############################################################################
+!###############################################################################
 !###############################################################################
 !
 !!#define PROFILE_ON

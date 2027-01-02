@@ -4,6 +4,7 @@ module visc_flux_mod
   use module_kind_types
   use eqn_idx_mod, only : nec,nmx,nmy,nmz,nmb,nme,nee,nq
   use eqn_idx_mod, only : ncs,ntemp,nvisc,ncond,ng
+  use ovar,        only : use_persistent_workspaces
   use timer_mod, only : solver_timer
   !
   implicit none
@@ -14,17 +15,6 @@ module visc_flux_mod
   public :: visc_wall_flx_gpu
   public :: common_vflx_ave_fluxes_gpu
   public :: common_vflx_ave_sol_and_grad_gpu
-  !
-  !.. Persistent Workspaces (grow-only on leading dimension) ..
-  real(wp), save, allocatable :: hsi_ws(:,:)
-  real(wp), save, allocatable :: dpvdx_ws(:,:,:)
-  real(wp), save, allocatable :: mixture_flux_ws(:,:)
-  real(wp), save, allocatable :: lvflx_ws(:,:,:)
-  real(wp), save, allocatable :: rvflx_ws(:,:,:)
-  real(wp), save, allocatable :: com_cv_ws(:,:)
-  real(wp), save, allocatable :: com_gp_ws(:,:)
-  real(wp), save, allocatable :: com_dcvdx_ws(:,:,:)
-  real(wp), save, allocatable :: com_vflx_ws(:,:,:)
   !
 contains
 !
@@ -110,43 +100,43 @@ subroutine visc_flx_cv_gpu_3d(n1,n2,cv,gp,dcvdx,return_value)
   real(wp) :: val,hi,dsdx,dsdy,dsdz
   real(wp) :: schmidt_lam_inv
   !
+  !.. Local Allocatable Arrays ..
+  real(wp), save, allocatable :: hsi(:,:)
+  real(wp), save, allocatable :: dpvdx(:,:,:)
+  !
 continue
   !
   np = size(return_value,dim=1)
   !
-  if (.not. allocated(dpvdx_ws)) then
-    allocate ( dpvdx_ws(1:np,1:3,1:nq) )
-    !$ACC ENTER DATA CREATE(dpvdx_ws)
-  else if (size(dpvdx_ws,1) < np .or. &
-           size(dpvdx_ws,2) /= 3 .or. &
-           size(dpvdx_ws,3) /= nq) then
-    !$ACC EXIT DATA DELETE(dpvdx_ws)
-    deallocate ( dpvdx_ws )
-    allocate ( dpvdx_ws(1:np,1:3,1:nq) )
-    !$ACC ENTER DATA CREATE(dpvdx_ws)
+  if (.not. allocated(dpvdx)) then
+    allocate ( dpvdx(1:np,1:3,1:nq) )
+  else if (size(dpvdx,dim=1) < np) then
+    deallocate ( dpvdx )
+    allocate ( dpvdx(1:np,1:3,1:nq) )
   end if
+  !$ACC ENTER DATA CREATE(dpvdx)
   !
   ! Compute the gradients of the primitive variables
   !
-  call grad_cv_to_grad_pv_gpu(n1,n2,cv,gp,dcvdx,dpvdx_ws)
+  call grad_cv_to_grad_pv_gpu(n1,n2,cv,gp,dcvdx,dpvdx)
   !
-  !$ACC PARALLEL LOOP PRESENT(cv,gp,return_value,dpvdx_ws)
+  !$ACC PARALLEL LOOP PRESENT(cv,gp,return_value,dpvdx)
   do n = n1,n2
     !
     mvsc = gp(n,nvisc)
     mcdt = gp(n,ncond)
     !
-    dudx = mvsc * dpvdx_ws(n,1,nmx)
-    dudy = mvsc * dpvdx_ws(n,2,nmx)
-    dudz = mvsc * dpvdx_ws(n,3,nmx)
+    dudx = mvsc * dpvdx(n,1,nmx)
+    dudy = mvsc * dpvdx(n,2,nmx)
+    dudz = mvsc * dpvdx(n,3,nmx)
     !
-    dvdx = mvsc * dpvdx_ws(n,1,nmy)
-    dvdy = mvsc * dpvdx_ws(n,2,nmy)
-    dvdz = mvsc * dpvdx_ws(n,3,nmy)
+    dvdx = mvsc * dpvdx(n,1,nmy)
+    dvdy = mvsc * dpvdx(n,2,nmy)
+    dvdz = mvsc * dpvdx(n,3,nmy)
     !
-    dwdx = mvsc * dpvdx_ws(n,1,nmz)
-    dwdy = mvsc * dpvdx_ws(n,2,nmz)
-    dwdz = mvsc * dpvdx_ws(n,3,nmz)
+    dwdx = mvsc * dpvdx(n,1,nmz)
+    dwdy = mvsc * dpvdx(n,2,nmz)
+    dwdz = mvsc * dpvdx(n,3,nmz)
     !
     ave_ext_rate = two3 * (dudx + dvdy + dwdz)
     !
@@ -182,47 +172,45 @@ continue
     !
     rho_inv = one/cv(n,nec)
     !
-    return_value(n,1,nee) = mcdt*dpvdx_ws(n,1,nee) + rho_inv*cv(n,nmx)*tauxx &
-                                                   + rho_inv*cv(n,nmy)*tauxy &
-                                                   + rho_inv*cv(n,nmz)*tauxz
+    return_value(n,1,nee) = mcdt*dpvdx(n,1,nee) + rho_inv*cv(n,nmx)*tauxx &
+                                                + rho_inv*cv(n,nmy)*tauxy &
+                                                + rho_inv*cv(n,nmz)*tauxz
     !
-    return_value(n,2,nee) = mcdt*dpvdx_ws(n,2,nee) + rho_inv*cv(n,nmx)*tauxy &
-                                                   + rho_inv*cv(n,nmy)*tauyy &
-                                                   + rho_inv*cv(n,nmz)*tauyz
+    return_value(n,2,nee) = mcdt*dpvdx(n,2,nee) + rho_inv*cv(n,nmx)*tauxy &
+                                                + rho_inv*cv(n,nmy)*tauyy &
+                                                + rho_inv*cv(n,nmz)*tauyz
     !
-    return_value(n,3,nee) = mcdt*dpvdx_ws(n,3,nee) + rho_inv*cv(n,nmx)*tauxz &
-                                                   + rho_inv*cv(n,nmy)*tauyz &
-                                                   + rho_inv*cv(n,nmz)*tauzz
+    return_value(n,3,nee) = mcdt*dpvdx(n,3,nee) + rho_inv*cv(n,nmx)*tauxz &
+                                                + rho_inv*cv(n,nmy)*tauyz &
+                                                + rho_inv*cv(n,nmz)*tauzz
     !
   end do
   !
   if (ncs > 0) then
     !
-    if (.not. allocated(hsi_ws)) then
-      allocate ( hsi_ws(1:np,1:ncs) )
-      !$ACC ENTER DATA CREATE(hsi_ws)
-    else if (size(hsi_ws,1) < np .or. size(hsi_ws,2) /= ncs) then
-      !$ACC EXIT DATA DELETE(hsi_ws)
-      deallocate ( hsi_ws )
-      allocate ( hsi_ws(1:np,1:ncs) )
-      !$ACC ENTER DATA CREATE(hsi_ws)
+    if (.not. allocated(hsi)) then
+      allocate ( hsi(1:np,1:ncs) )
+    else if (size(hsi,dim=1) < np) then
+      deallocate ( hsi )
+      allocate ( hsi(1:np,1:ncs) )
     end if
+    !$ACC ENTER DATA CREATE(hsi)
     !
-    call compute_species_enthalpy(n1,n2,gp(:,ntemp),hsi_ws)
+    call compute_species_enthalpy(n1,n2,gp(:,ntemp),hsi)
     !
     schmidt_lam_inv = one / schmidt_lam
     !
     do m = 1,ncs
       !
-      !$ACC PARALLEL LOOP PRESENT(hsi_ws,gp,dpvdx_ws,return_value)
+      !$ACC PARALLEL LOOP PRESENT(hsi,gp,dpvdx,return_value)
       do n = n1,n2
         !
         val = gp(n,nvisc) * schmidt_lam_inv
-        hi = hsi_ws(n,m)
+        hi = hsi(n,m)
         !
-        dsdx = val*dpvdx_ws(n,1,m)
-        dsdy = val*dpvdx_ws(n,2,m)
-        dsdz = val*dpvdx_ws(n,3,m)
+        dsdx = val*dpvdx(n,1,m)
+        dsdy = val*dpvdx(n,2,m)
+        dsdz = val*dpvdx(n,3,m)
         !
         return_value(n,1,m) = dsdx
         return_value(n,2,m) = dsdy
@@ -236,7 +224,13 @@ continue
       !
     end do
     !
+    !$ACC EXIT DATA DELETE(hsi)
+    if (.not. use_persistent_workspaces) deallocate ( hsi )
+    !
   end if
+  !
+  !$ACC EXIT DATA DELETE(dpvdx)
+  if (.not. use_persistent_workspaces) deallocate ( dpvdx )
   !
 end subroutine visc_flx_cv_gpu_3d
 !
@@ -271,37 +265,38 @@ subroutine visc_flx_cv_gpu_2d(n1,n2,cv,gp,dcvdx,return_value,output_visc_fluxes)
   real(wp) :: val,hi,dsdx,dsdy
   real(wp) :: schmidt_lam_inv
   !
+  !.. Local Allocatable Arrays ..
+  real(wp), save, allocatable :: hsi(:,:)
+  real(wp), save, allocatable :: dpvdx(:,:,:)
+  real(wp), save, allocatable :: mixture_flux(:,:)
+  !
 continue
   !
   np = size(return_value,dim=1)
   !
-  if (.not. allocated(dpvdx_ws)) then
-    allocate ( dpvdx_ws(1:np,1:2,1:nq) )
-    !$ACC ENTER DATA CREATE(dpvdx_ws)
-  else if (size(dpvdx_ws,1) < np .or. &
-           size(dpvdx_ws,2) /= 2 .or. &
-           size(dpvdx_ws,3) /= nq) then
-    !$ACC EXIT DATA DELETE(dpvdx_ws)
-    deallocate ( dpvdx_ws )
-    allocate ( dpvdx_ws(1:np,1:2,1:nq) )
-    !$ACC ENTER DATA CREATE(dpvdx_ws)
+  if (.not. allocated(dpvdx)) then
+    allocate ( dpvdx(1:np,1:2,1:nq) )
+  else if (size(dpvdx,dim=1) < np) then
+    deallocate ( dpvdx )
+    allocate ( dpvdx(1:np,1:2,1:nq) )
   end if
+  !$ACC ENTER DATA CREATE(dpvdx)
   !
   ! Compute the gradients of the primitive variables
   !
-  call grad_cv_to_grad_pv_gpu(n1,n2,cv,gp,dcvdx,dpvdx_ws)
+  call grad_cv_to_grad_pv_gpu(n1,n2,cv,gp,dcvdx,dpvdx)
   !
-  !$ACC PARALLEL LOOP PRESENT(cv,gp,return_value,dpvdx_ws)
+  !$ACC PARALLEL LOOP PRESENT(cv,gp,return_value,dpvdx)
   do n = n1,n2
     !
     mvsc = gp(n,nvisc)
     mcdt = gp(n,ncond)
     !
-    dudx = mvsc * dpvdx_ws(n,1,nmx)
-    dudy = mvsc * dpvdx_ws(n,2,nmx)
+    dudx = mvsc * dpvdx(n,1,nmx)
+    dudy = mvsc * dpvdx(n,2,nmx)
     !
-    dvdx = mvsc * dpvdx_ws(n,1,nmy)
-    dvdy = mvsc * dpvdx_ws(n,2,nmy)
+    dvdx = mvsc * dpvdx(n,1,nmy)
+    dvdy = mvsc * dpvdx(n,2,nmy)
     !
     ave_ext_rate = two3 * (dudx + dvdy)
     !
@@ -326,11 +321,11 @@ continue
     !
     rho_inv = one/cv(n,nec)
     !
-    return_value(n,1,nee) = mcdt*dpvdx_ws(n,1,nee) + rho_inv*cv(n,nmx)*tauxx &
-                                                   + rho_inv*cv(n,nmy)*tauxy
+    return_value(n,1,nee) = mcdt*dpvdx(n,1,nee) + rho_inv*cv(n,nmx)*tauxx &
+                                                + rho_inv*cv(n,nmy)*tauxy
     !
-    return_value(n,2,nee) = mcdt*dpvdx_ws(n,2,nee) + rho_inv*cv(n,nmx)*tauxy &
-                                                   + rho_inv*cv(n,nmy)*tauyy
+    return_value(n,2,nee) = mcdt*dpvdx(n,2,nee) + rho_inv*cv(n,nmx)*tauxy &
+                                                + rho_inv*cv(n,nmy)*tauyy
     !
   end do
   !
@@ -360,51 +355,42 @@ continue
   !
   if (ncs > 0) then
     !
-    if (.not. allocated(mixture_flux_ws)) then
-      allocate ( mixture_flux_ws(1:np,1:2) )
-      !$ACC ENTER DATA CREATE(mixture_flux_ws)
-    else if (size(mixture_flux_ws,1) < np .or. size(mixture_flux_ws,2) /= 2) then
-      !$ACC EXIT DATA DELETE(mixture_flux_ws)
-      deallocate ( mixture_flux_ws )
-      allocate ( mixture_flux_ws(1:np,1:2) )
-      !$ACC ENTER DATA CREATE(mixture_flux_ws)
+    if (.not. allocated(mixture_flux)) then
+      allocate ( mixture_flux(1:np,1:2) )
+    else if (size(mixture_flux,dim=1) < np) then
+      deallocate ( mixture_flux )
+      allocate ( mixture_flux(1:np,1:2) )
     end if
-    !$ACC PARALLEL LOOP PRESENT(mixture_flux_ws)
-    do n = n1,n2
-      mixture_flux_ws(n,1) = zero
-      mixture_flux_ws(n,2) = zero
-    end do
-    !
-    if (.not. allocated(hsi_ws)) then
-      allocate ( hsi_ws(1:np,1:ncs) )
-      !$ACC ENTER DATA CREATE(hsi_ws)
-    else if (size(hsi_ws,1) < np .or. size(hsi_ws,2) /= ncs) then
-      !$ACC EXIT DATA DELETE(hsi_ws)
-      deallocate ( hsi_ws )
-      allocate ( hsi_ws(1:np,1:ncs) )
-      !$ACC ENTER DATA CREATE(hsi_ws)
+    mixture_flux(n1:n2,1:2) = zero
+    !$ACC ENTER DATA CREATE(mixture_flux)
+    if (.not. allocated(hsi)) then
+      allocate ( hsi(1:np,1:ncs) )
+    else if (size(hsi,dim=1) < np) then
+      deallocate ( hsi )
+      allocate ( hsi(1:np,1:ncs) )
     end if
+    !$ACC ENTER DATA CREATE(hsi)
     !
-    call compute_species_enthalpy(n1,n2,gp(:,ntemp),hsi_ws)
+    call compute_species_enthalpy(n1,n2,gp(:,ntemp),hsi)
     !
     schmidt_lam_inv = one / schmidt_lam
     !
     do m = 1,ncs
       !
-      !$ACC PARALLEL LOOP PRESENT(hsi_ws,gp,dpvdx_ws,return_value,mixture_flux_ws)
+      !$ACC PARALLEL LOOP PRESENT(hsi,gp,dpvdx,return_value)
       do n = n1,n2
         !
         val = gp(n,nvisc) * schmidt_lam_inv
-        hi = hsi_ws(n,m)
+        hi = hsi(n,m)
         !
-        dsdx = val*dpvdx_ws(n,1,m)
-        dsdy = val*dpvdx_ws(n,2,m)
+        dsdx = val*dpvdx(n,1,m)
+        dsdy = val*dpvdx(n,2,m)
         !
         return_value(n,1,m) = dsdx
         return_value(n,2,m) = dsdy
         !
-        mixture_flux_ws(n,1) = mixture_flux_ws(n,1) + hi*dsdx
-        mixture_flux_ws(n,2) = mixture_flux_ws(n,2) + hi*dsdx
+        mixture_flux(n,1) = mixture_flux(n,1) + hi*dsdx
+        mixture_flux(n,2) = mixture_flux(n,2) + hi*dsdx
         !
        !return_value(n,1,nee) = return_value(n,1,nee) + hi*dsdx
        !return_value(n,2,nee) = return_value(n,2,nee) + hi*dsdy
@@ -412,6 +398,9 @@ continue
       end do
       !
     end do
+    !
+    !$ACC EXIT DATA DELETE(hsi)
+    if (.not. use_persistent_workspaces) deallocate ( hsi )
     !
     if (present(output_visc_fluxes)) then
       if (output_visc_fluxes) then
@@ -427,7 +416,7 @@ continue
           do n = 1,size(return_value,dim=1)
             write (io,4) n, (xyz(l,n), l=1,2), &
                            ((return_value(n,l,m), l=1,2), m=1,ncs), &
-                            (mixture_flux_ws(n,l), l=1,2)
+                            (mixture_flux(n,l), l=1,2)
           end do
           close (io)
           3 format ("species_visc_fluxes_at_sp.",i0,".dat")
@@ -437,13 +426,19 @@ continue
       end if
     end if
     !
-    !$ACC PARALLEL LOOP PRESENT(return_value,mixture_flux_ws)
+    !$ACC PARALLEL LOOP PRESENT(return_value,mixture_flux)
     do n = n1,n2
-      return_value(n,1,nee) = return_value(n,1,nee) + mixture_flux_ws(n,1)
-      return_value(n,2,nee) = return_value(n,2,nee) + mixture_flux_ws(n,2)
+      return_value(n,1,nee) = return_value(n,1,nee) + mixture_flux(n,1)
+      return_value(n,2,nee) = return_value(n,2,nee) + mixture_flux(n,2)
     end do
     !
+    !$ACC EXIT DATA DELETE(mixture_flux)
+    if (.not. use_persistent_workspaces) deallocate ( mixture_flux )
+    !
   end if
+  !
+  !$ACC EXIT DATA DELETE(dpvdx)
+  if (.not. use_persistent_workspaces) deallocate ( dpvdx )
   !
 end subroutine visc_flx_cv_gpu_2d
 !
@@ -471,33 +466,33 @@ subroutine visc_flx_cv_gpu_1d(n1,n2,cv,gp,dcvdx,return_value)
   real(wp) :: tauxx,dsdx
   real(wp) :: schmidt_lam_inv
   !
+  !.. Local Allocatable Arrays ..
+  real(wp), save, allocatable :: hsi(:,:)
+  real(wp), save, allocatable :: dpvdx(:,:,:)
+  !
 continue
   !
   np = size(return_value,dim=1)
   !
-  if (.not. allocated(dpvdx_ws)) then
-    allocate ( dpvdx_ws(1:np,1:1,1:nq) )
-    !$ACC ENTER DATA CREATE(dpvdx_ws)
-  else if (size(dpvdx_ws,1) < np .or. &
-           size(dpvdx_ws,2) /= 1 .or. &
-           size(dpvdx_ws,3) /= nq) then
-    !$ACC EXIT DATA DELETE(dpvdx_ws)
-    deallocate ( dpvdx_ws )
-    allocate ( dpvdx_ws(1:np,1:1,1:nq) )
-    !$ACC ENTER DATA CREATE(dpvdx_ws)
+  if (.not. allocated(dpvdx)) then
+    allocate ( dpvdx(1:np,1:1,1:nq) )
+  else if (size(dpvdx,dim=1) < np) then
+    deallocate ( dpvdx )
+    allocate ( dpvdx(1:np,1:1,1:nq) )
   end if
+  !$ACC ENTER DATA CREATE(dpvdx)
   !
   ! Get the gradients of the primitive variables using the
   ! gradients of the conservative variables and the product rule
   !
-  call grad_cv_to_grad_pv_gpu(n1,n2,cv,gp,dcvdx,dpvdx_ws)
+  call grad_cv_to_grad_pv_gpu(n1,n2,cv,gp,dcvdx,dpvdx)
   !
   ! Density flux is zero
   !
-  !$ACC PARALLEL LOOP PRESENT(cv,gp,return_value,dpvdx_ws)
+  !$ACC PARALLEL LOOP PRESENT(cv,gp,return_value,dpvdx)
   do n = n1,n2
     !
-    tauxx = two * two3 * gp(n,nvisc) * dpvdx_ws(n,1,nmx)
+    tauxx = two * two3 * gp(n,nvisc) * dpvdx(n,1,nmx)
     !
     ! Density flux is zero
     !
@@ -509,43 +504,47 @@ continue
     !
     ! Energy Equation
     !
-    return_value(n,1,nee) = gp(n,ncond)*dpvdx_ws(n,1,nee) &
+    return_value(n,1,nee) = gp(n,ncond)*dpvdx(n,1,nee) &
                           + tauxx*cv(n,nmx)/cv(n,nec)
     !
   end do
   !
   if (ncs > 0) then
     !
-    if (.not. allocated(hsi_ws)) then
-      allocate ( hsi_ws(1:np,1:ncs) )
-      !$ACC ENTER DATA CREATE(hsi_ws)
-    else if (size(hsi_ws,1) < np .or. size(hsi_ws,2) /= ncs) then
-      !$ACC EXIT DATA DELETE(hsi_ws)
-      deallocate ( hsi_ws )
-      allocate ( hsi_ws(1:np,1:ncs) )
-      !$ACC ENTER DATA CREATE(hsi_ws)
+    if (.not. allocated(hsi)) then
+      allocate ( hsi(1:np,1:ncs) )
+    else if (size(hsi,dim=1) < np) then
+      deallocate ( hsi )
+      allocate ( hsi(1:np,1:ncs) )
     end if
+    !$ACC ENTER DATA CREATE(hsi)
     !
-    call compute_species_enthalpy(n1,n2,gp(:,ntemp),hsi_ws)
+    call compute_species_enthalpy(n1,n2,gp(:,ntemp),hsi)
     !
     schmidt_lam_inv = one / schmidt_lam
     !
     do m = 1,ncs
       !
-      !$ACC PARALLEL LOOP PRESENT(hsi_ws,gp,dpvdx_ws,return_value)
+      !$ACC PARALLEL LOOP PRESENT(hsi,gp,dpvdx,return_value)
       do n = n1,n2
         !
-        dsdx = gp(n,nvisc)*schmidt_lam_inv*dpvdx_ws(n,1,m)
+        dsdx = gp(n,nvisc)*schmidt_lam_inv*dpvdx(n,1,m)
         !
         return_value(n,1,m) = dsdx
         !
-        return_value(n,1,nee) = return_value(n,1,nee) + hsi_ws(n,m)*dsdx
+        return_value(n,1,nee) = return_value(n,1,nee) + hsi(n,m)*dsdx
         !
       end do
       !
     end do
     !
+    !$ACC EXIT DATA DELETE(hsi)
+    if (.not. use_persistent_workspaces) deallocate ( hsi )
+    !
   end if
+  !
+  !$ACC EXIT DATA DELETE(dpvdx)
+  if (.not. use_persistent_workspaces) deallocate ( dpvdx )
   !
 end subroutine visc_flx_cv_gpu_1d
 !
@@ -597,9 +596,9 @@ end subroutine visc_wall_flx_gpu
 !
 !###############################################################################
 !
-!#ifndef DISABLE_PURE
-!pure &
-!#endif
+#ifndef DISABLE_PURE
+pure &
+#endif
 subroutine visc_wall_flx_gpu_3d(n1,n2,facenrm,face_cv,face_gp,face_dcvdx, &
                                      return_value)
   !
@@ -623,6 +622,9 @@ subroutine visc_wall_flx_gpu_3d(n1,n2,facenrm,face_cv,face_gp,face_dcvdx, &
   real(wp) :: rny,vely,dudy,dvdy,dwdy,dtdy,tflx_y,vflux
   real(wp) :: rnz,velz,dudz,dvdz,dwdz,dtdz,tflx_z,wflux
   real(wp) :: val,dsdx,dsdy,dsdz,sflux,schmidt_lam_inv
+  !
+  !.. Local Allocatable Arrays ..
+  real(wp), allocatable :: hsi(:,:)
   !
 continue
   !
@@ -710,23 +712,16 @@ continue
   !
   if (ncs > 0) then
     !
-    if (.not. allocated(hsi_ws)) then
-      allocate ( hsi_ws(1:np,1:ncs) )
-      !$ACC ENTER DATA CREATE(hsi_ws)
-    else if (size(hsi_ws,1) < np .or. size(hsi_ws,2) /= ncs) then
-      !$ACC EXIT DATA DELETE(hsi_ws)
-      deallocate ( hsi_ws )
-      allocate ( hsi_ws(1:np,1:ncs) )
-      !$ACC ENTER DATA CREATE(hsi_ws)
-    end if
+    allocate ( hsi(1:np,1:ncs) )
+    !$ACC ENTER DATA CREATE(hsi)
     !
-    call compute_species_enthalpy(n1,n2,face_gp(:,ntemp,2),hsi_ws)
+    call compute_species_enthalpy(n1,n2,face_gp(:,ntemp,2),hsi)
     !
     schmidt_lam_inv = one / schmidt_lam
     !
     do m = 1,ncs
       !
-      !$ACC PARALLEL LOOP PRESENT(facenrm,hsi_ws,face_gp,face_dcvdx,return_value)
+      !$ACC PARALLEL LOOP PRESENT(facenrm,hsi,face_gp,face_dcvdx,return_value)
       do n = n1,n2
         !
         val = face_gp(n,nvisc,2) * schmidt_lam_inv
@@ -738,11 +733,14 @@ continue
         sflux = dsdx + dsdy + dsdz
         !
         return_value(n,m)   = return_value(n,m)   - sflux
-        return_value(n,nee) = return_value(n,nee) - sflux*hsi_ws(n,m)
+        return_value(n,nee) = return_value(n,nee) - sflux*hsi(n,m)
         !
       end do
       !
     end do
+    !
+    !$ACC EXIT DATA DELETE(hsi)
+    deallocate ( hsi )
     !
   end if
   !
@@ -750,9 +748,9 @@ end subroutine visc_wall_flx_gpu_3d
 !
 !###############################################################################
 !
-!#ifndef DISABLE_PURE
-!pure &
-!#endif
+#ifndef DISABLE_PURE
+pure &
+#endif
 subroutine visc_wall_flx_gpu_2d(n1,n2,facenrm,face_cv,face_gp,face_dcvdx, &
                                 return_value)
   !
@@ -775,6 +773,9 @@ subroutine visc_wall_flx_gpu_2d(n1,n2,facenrm,face_cv,face_gp,face_dcvdx, &
   real(wp) :: rnx,velx,dudx,dvdx,dwdx,dtdx,tflx_x,uflux
   real(wp) :: rny,vely,dudy,dvdy,dwdy,dtdy,tflx_y,vflux
   real(wp) :: val,dsdx,dsdy,sflux,schmidt_lam_inv
+  !
+  !.. Local Allocatable Arrays ..
+  real(wp), allocatable :: hsi(:,:)
   !
 continue
   !
@@ -846,23 +847,16 @@ continue
   !
   if (ncs > 0) then
     !
-    if (.not. allocated(hsi_ws)) then
-      allocate ( hsi_ws(1:np,1:ncs) )
-      !$ACC ENTER DATA CREATE(hsi_ws)
-    else if (size(hsi_ws,1) < np .or. size(hsi_ws,2) /= ncs) then
-      !$ACC EXIT DATA DELETE(hsi_ws)
-      deallocate ( hsi_ws )
-      allocate ( hsi_ws(1:np,1:ncs) )
-      !$ACC ENTER DATA CREATE(hsi_ws)
-    end if
+    allocate ( hsi(1:np,1:ncs) )
+    !$ACC ENTER DATA CREATE(hsi)
     !
-    call compute_species_enthalpy(n1,n2,face_gp(:,ntemp,2),hsi_ws)
+    call compute_species_enthalpy(n1,n2,face_gp(:,ntemp,2),hsi)
     !
     schmidt_lam_inv = one / schmidt_lam
     !
     do m = 1,ncs
       !
-      !$ACC PARALLEL LOOP PRESENT(facenrm,hsi_ws,face_gp,face_dcvdx,return_value)
+      !$ACC PARALLEL LOOP PRESENT(facenrm,hsi,face_gp,face_dcvdx,return_value)
       do n = n1,n2
         !
         val = face_gp(n,nvisc,2) * schmidt_lam_inv
@@ -873,11 +867,14 @@ continue
         sflux = dsdx + dsdy
         !
         return_value(n,m)   = return_value(n,m)   - sflux
-        return_value(n,nee) = return_value(n,nee) - sflux*hsi_ws(n,m)
+        return_value(n,nee) = return_value(n,nee) - sflux*hsi(n,m)
         !
       end do
       !
     end do
+    !
+    !$ACC EXIT DATA DELETE(hsi)
+    deallocate ( hsi )
     !
   end if
   !
@@ -885,9 +882,9 @@ end subroutine visc_wall_flx_gpu_2d
 !
 !###############################################################################
 !
-!#ifndef DISABLE_PURE
-!pure &
-!#endif
+#ifndef DISABLE_PURE
+pure &
+#endif
 subroutine visc_wall_flx_gpu_1d(n1,n2,facenrm,face_cv,face_gp,face_dcvdx, &
                                      return_value)
   !
@@ -908,6 +905,9 @@ subroutine visc_wall_flx_gpu_1d(n1,n2,facenrm,face_cv,face_gp,face_dcvdx, &
   real(wp) :: mvsc,mcdt,tflux,tauxx
   real(wp) :: rnx,velx,dudx,dtdx,tflx_x,uflux
   real(wp) :: val,sflux,schmidt_lam_inv
+  !
+  !.. Local Allocatable Arrays ..
+  real(wp), allocatable :: hsi(:,:)
   !
 continue
   !
@@ -962,23 +962,16 @@ continue
   !
   if (ncs > 0) then
     !
-    if (.not. allocated(hsi_ws)) then
-      allocate ( hsi_ws(1:np,1:ncs) )
-      !$ACC ENTER DATA CREATE(hsi_ws)
-    else if (size(hsi_ws,1) < np .or. size(hsi_ws,2) /= ncs) then
-      !$ACC EXIT DATA DELETE(hsi_ws)
-      deallocate ( hsi_ws )
-      allocate ( hsi_ws(1:np,1:ncs) )
-      !$ACC ENTER DATA CREATE(hsi_ws)
-    end if
+    allocate ( hsi(1:np,1:ncs) )
+    !$ACC ENTER DATA CREATE(hsi)
     !
-    call compute_species_enthalpy(n1,n2,face_gp(:,ntemp,2),hsi_ws)
+    call compute_species_enthalpy(n1,n2,face_gp(:,ntemp,2),hsi)
     !
     schmidt_lam_inv = one / schmidt_lam
     !
     do m = 1,ncs
       !
-      !$ACC PARALLEL LOOP PRESENT(facenrm,hsi_ws,face_gp,face_dcvdx,return_value)
+      !$ACC PARALLEL LOOP PRESENT(facenrm,hsi,face_gp,face_dcvdx,return_value)
       do n = n1,n2
         !
         val = face_gp(n,nvisc,2) * schmidt_lam_inv
@@ -986,11 +979,14 @@ continue
         sflux = val*face_dcvdx(n,1,m,2)*facenrm(1,n)
         !
         return_value(n,m)   = return_value(n,m)   - sflux
-        return_value(n,nee) = return_value(n,nee) - sflux*hsi_ws(n,m)
+        return_value(n,nee) = return_value(n,nee) - sflux*hsi(n,m)
         !
       end do
       !
     end do
+    !
+    !$ACC EXIT DATA DELETE(hsi)
+    deallocate ( hsi )
     !
   end if
   !
@@ -1071,47 +1067,39 @@ subroutine common_vflx_ave_fluxes_gpu_3d(n1,n2,facenrm,face_cv,face_gp, &
   real(wp) :: ds,vjump,penalty,vflux
   real(wp) :: vflx_x,vflx_y,vflx_z
   !
+  !.. Local Allocatable Arrays ..
+  real(wp), save, allocatable :: lvflx(:,:,:)
+  real(wp), save, allocatable :: rvflx(:,:,:)
+  !
 continue
   !
   np = size(face_dcvdx,dim=1)
   !
-  if (.not. allocated(lvflx_ws)) then
-    allocate ( lvflx_ws(1:np,1:3,1:nq) )
-    !$ACC ENTER DATA CREATE(lvflx_ws)
-  else if (size(lvflx_ws,1) < np .or. &
-           size(lvflx_ws,2) /= 3 .or. &
-           size(lvflx_ws,3) /= nq) then
-    !$ACC EXIT DATA DELETE(lvflx_ws)
-    deallocate ( lvflx_ws )
-    allocate ( lvflx_ws(1:np,1:3,1:nq) )
-    !$ACC ENTER DATA CREATE(lvflx_ws)
+  if (.not. allocated(lvflx)) then
+    allocate ( lvflx(1:np,1:3,1:nq) )
+    allocate ( rvflx(1:np,1:3,1:nq) )
+  else if (size(lvflx,dim=1) < np) then
+    deallocate ( lvflx , rvflx )
+    allocate ( lvflx(1:np,1:3,1:nq) )
+    allocate ( rvflx(1:np,1:3,1:nq) )
   end if
-  if (.not. allocated(rvflx_ws)) then
-    allocate ( rvflx_ws(1:np,1:3,1:nq) )
-    !$ACC ENTER DATA CREATE(rvflx_ws)
-  else if (size(rvflx_ws,1) < np .or. &
-           size(rvflx_ws,2) /= 3 .or. &
-           size(rvflx_ws,3) /= nq) then
-    !$ACC EXIT DATA DELETE(rvflx_ws)
-    deallocate ( rvflx_ws )
-    allocate ( rvflx_ws(1:np,1:3,1:nq) )
-    !$ACC ENTER DATA CREATE(rvflx_ws)
-  end if
+  !
+  !$ACC DATA CREATE(lvflx,rvflx)
   !
   ! Get the left viscous fluxes
   !
   call visc_flx_cv_gpu_3d(n1,n2,face_cv(:,:,1),face_gp(:,:,1), &
-                          face_dcvdx(:,:,:,1),lvflx_ws)
+                          face_dcvdx(:,:,:,1),lvflx)
   !
   ! Get the right viscous fluxes
   !
   call visc_flx_cv_gpu_3d(n1,n2,face_cv(:,:,2),face_gp(:,:,2), &
-                          face_dcvdx(:,:,:,2),rvflx_ws)
+                          face_dcvdx(:,:,:,2),rvflx)
   !
   ! Use the LDG method to compute the common viscous flux vector
   !
   !$ACC PARALLEL LOOP COLLAPSE(2) &
-  !$ACC&              PRESENT(facenrm,face_cv,return_value,lvflx_ws,rvflx_ws)
+  !$ACC&              PRESENT(facenrm,face_cv,return_value,lvflx,rvflx)
   do m = 1,nq
     do n = n1,n2
       !
@@ -1126,13 +1114,13 @@ continue
       lcv = face_cv(n,m,1)
       rcv = face_cv(n,m,2)
       !
-      lfx = lvflx_ws(n,1,m)
-      lfy = lvflx_ws(n,2,m)
-      lfz = lvflx_ws(n,3,m)
+      lfx = lvflx(n,1,m)
+      lfy = lvflx(n,2,m)
+      lfz = lvflx(n,3,m)
       !
-      rfx = rvflx_ws(n,1,m)
-      rfy = rvflx_ws(n,2,m)
-      rfz = rvflx_ws(n,3,m)
+      rfx = rvflx(n,1,m)
+      rfy = rvflx(n,2,m)
+      rfz = rvflx(n,3,m)
       !
       ! Compute the common averaging terms by applying the
       ! averaging operator {{.}} to the viscous flux vectors
@@ -1170,6 +1158,12 @@ continue
     end do
   end do
   !
+  !$ACC END DATA
+  if (.not. use_persistent_workspaces) then
+    deallocate ( rvflx )
+    deallocate ( lvflx )
+  end if
+  !
 end subroutine common_vflx_ave_fluxes_gpu_3d
 !
 !###############################################################################
@@ -1201,47 +1195,39 @@ subroutine common_vflx_ave_fluxes_gpu_2d(n1,n2,facenrm,face_cv,face_gp, &
   real(wp) :: ds,vjump,penalty,vflux
   real(wp) :: vflx_x,vflx_y
   !
+  !.. Local Allocatable Arrays ..
+  real(wp), save, allocatable :: lvflx(:,:,:)
+  real(wp), save, allocatable :: rvflx(:,:,:)
+  !
 continue
   !
   np = size(face_dcvdx,dim=1)
   !
-  if (.not. allocated(lvflx_ws)) then
-    allocate ( lvflx_ws(1:np,1:2,1:nq) )
-    !$ACC ENTER DATA CREATE(lvflx_ws)
-  else if (size(lvflx_ws,1) < np .or. &
-           size(lvflx_ws,2) /= 2 .or. &
-           size(lvflx_ws,3) /= nq) then
-    !$ACC EXIT DATA DELETE(lvflx_ws)
-    deallocate ( lvflx_ws )
-    allocate ( lvflx_ws(1:np,1:2,1:nq) )
-    !$ACC ENTER DATA CREATE(lvflx_ws)
+  if (.not. allocated(lvflx)) then
+    allocate ( lvflx(1:np,1:2,1:nq) )
+    allocate ( rvflx(1:np,1:2,1:nq) )
+  else if (size(lvflx,dim=1) < np) then
+    deallocate ( lvflx , rvflx )
+    allocate ( lvflx(1:np,1:2,1:nq) )
+    allocate ( rvflx(1:np,1:2,1:nq) )
   end if
-  if (.not. allocated(rvflx_ws)) then
-    allocate ( rvflx_ws(1:np,1:2,1:nq) )
-    !$ACC ENTER DATA CREATE(rvflx_ws)
-  else if (size(rvflx_ws,1) < np .or. &
-           size(rvflx_ws,2) /= 2 .or. &
-           size(rvflx_ws,3) /= nq) then
-    !$ACC EXIT DATA DELETE(rvflx_ws)
-    deallocate ( rvflx_ws )
-    allocate ( rvflx_ws(1:np,1:2,1:nq) )
-    !$ACC ENTER DATA CREATE(rvflx_ws)
-  end if
+  !
+  !$ACC DATA CREATE(lvflx,rvflx)
   !
   ! Get the left viscous fluxes
   !
   call visc_flx_cv_gpu_2d(n1,n2,face_cv(:,:,1),face_gp(:,:,1), &
-                          face_dcvdx(:,:,:,1),lvflx_ws)
+                          face_dcvdx(:,:,:,1),lvflx)
   !
   ! Get the right viscous fluxes
   !
   call visc_flx_cv_gpu_2d(n1,n2,face_cv(:,:,2),face_gp(:,:,2), &
-                          face_dcvdx(:,:,:,2),rvflx_ws)
+                          face_dcvdx(:,:,:,2),rvflx)
   !
   ! Use the LDG method to compute the common viscous flux vector
   !
   !$ACC PARALLEL LOOP COLLAPSE(2) &
-  !$ACC&              PRESENT(facenrm,face_cv,return_value,lvflx_ws,rvflx_ws)
+  !$ACC&              PRESENT(facenrm,face_cv,return_value,lvflx,rvflx)
   do m = 1,nq
     do n = n1,n2
       !
@@ -1254,11 +1240,11 @@ continue
       lcv = face_cv(n,m,1)
       rcv = face_cv(n,m,2)
       !
-      lfx = lvflx_ws(n,1,m)
-      lfy = lvflx_ws(n,2,m)
+      lfx = lvflx(n,1,m)
+      lfy = lvflx(n,2,m)
       !
-      rfx = rvflx_ws(n,1,m)
-      rfy = rvflx_ws(n,2,m)
+      rfx = rvflx(n,1,m)
+      rfy = rvflx(n,2,m)
       !
       ! Compute the common averaging terms by applying the
       ! averaging operator {{.}} to the viscous flux vectors
@@ -1294,6 +1280,12 @@ continue
     end do
   end do
   !
+  !$ACC END DATA
+  if (.not. use_persistent_workspaces) then
+    deallocate ( rvflx )
+    deallocate ( lvflx )
+  end if
+  !
 end subroutine common_vflx_ave_fluxes_gpu_2d
 !
 !###############################################################################
@@ -1320,47 +1312,39 @@ subroutine common_vflx_ave_fluxes_gpu_1d(n1,n2,facenrm,face_cv,face_gp, &
   real(wp) :: rnx,lcv,lfx,rcv,rfx,vavex
   real(wp) :: vjump,penalty,vflux,vflx_x
   !
+  !.. Local Allocatable Arrays ..
+  real(wp), save, allocatable :: lvflx(:,:,:)
+  real(wp), save, allocatable :: rvflx(:,:,:)
+  !
 continue
   !
   np = size(face_dcvdx,dim=1)
   !
-  if (.not. allocated(lvflx_ws)) then
-    allocate ( lvflx_ws(1:np,1:1,1:nq) )
-    !$ACC ENTER DATA CREATE(lvflx_ws)
-  else if (size(lvflx_ws,1) < np .or. &
-           size(lvflx_ws,2) /= 1 .or. &
-           size(lvflx_ws,3) /= nq) then
-    !$ACC EXIT DATA DELETE(lvflx_ws)
-    deallocate ( lvflx_ws )
-    allocate ( lvflx_ws(1:np,1:1,1:nq) )
-    !$ACC ENTER DATA CREATE(lvflx_ws)
+  if (.not. allocated(lvflx)) then
+    allocate ( lvflx(1:np,1:1,1:nq) )
+    allocate ( rvflx(1:np,1:1,1:nq) )
+  else if (size(lvflx,dim=1) < np) then
+    deallocate ( lvflx , rvflx )
+    allocate ( lvflx(1:np,1:1,1:nq) )
+    allocate ( rvflx(1:np,1:1,1:nq) )
   end if
-  if (.not. allocated(rvflx_ws)) then
-    allocate ( rvflx_ws(1:np,1:1,1:nq) )
-    !$ACC ENTER DATA CREATE(rvflx_ws)
-  else if (size(rvflx_ws,1) < np .or. &
-           size(rvflx_ws,2) /= 1 .or. &
-           size(rvflx_ws,3) /= nq) then
-    !$ACC EXIT DATA DELETE(rvflx_ws)
-    deallocate ( rvflx_ws )
-    allocate ( rvflx_ws(1:np,1:1,1:nq) )
-    !$ACC ENTER DATA CREATE(rvflx_ws)
-  end if
+  !
+  !$ACC DATA CREATE(lvflx,rvflx)
   !
   ! Get the left viscous fluxes
   !
   call visc_flx_cv_gpu_1d(n1,n2,face_cv(:,:,1),face_gp(:,:,1), &
-                          face_dcvdx(:,:,:,1),lvflx_ws)
+                          face_dcvdx(:,:,:,1),lvflx)
   !
   ! Get the right viscous fluxes
   !
   call visc_flx_cv_gpu_1d(n1,n2,face_cv(:,:,2),face_gp(:,:,2), &
-                          face_dcvdx(:,:,:,2),rvflx_ws)
+                          face_dcvdx(:,:,:,2),rvflx)
   !
   ! Use the LDG method to compute the common viscous flux vector
   !
   !$ACC PARALLEL LOOP COLLAPSE(2) &
-  !$ACC&              PRESENT(facenrm,face_cv,return_value,lvflx_ws,rvflx_ws)
+  !$ACC&              PRESENT(facenrm,face_cv,return_value,lvflx,rvflx)
   do m = 1,nq
     do n = n1,n2
       !
@@ -1369,9 +1353,9 @@ continue
       lcv = face_cv(n,m,1)
       rcv = face_cv(n,m,2)
       !
-      lfx = lvflx_ws(n,1,m)
+      lfx = lvflx(n,1,m)
       !
-      rfx = rvflx_ws(n,1,m)
+      rfx = rvflx(n,1,m)
       !
       ! Compute the common averaging terms by applying the
       ! averaging operator {{.}} to the viscous flux vectors
@@ -1404,6 +1388,12 @@ continue
       !
     end do
   end do
+  !
+  !$ACC END DATA
+  if (.not. use_persistent_workspaces) then
+    deallocate ( rvflx )
+    deallocate ( lvflx )
+  end if
   !
 end subroutine common_vflx_ave_fluxes_gpu_1d
 !
@@ -1479,6 +1469,12 @@ end subroutine common_vflx_ave_sol_and_grad_gpu
   real(wp) :: rny,uny,ldy,rdy,vavey
   real(wp) :: rnz,unz,ldz,rdz,vavez
   !
+  !.. Local Allocatable Arrays ..
+  real(wp), allocatable :: com_cv(:,:)
+  real(wp), allocatable :: com_gp(:,:)
+  real(wp), allocatable :: com_dcvdx(:,:,:)
+  real(wp), allocatable :: com_vflx(:,:,:)
+  !
   !.. Local Parameters ..
   character(len=*), parameter :: pname = "common_vflx_ave_sol_and_grad_gpu_3d"
   !
@@ -1487,49 +1483,15 @@ continue
   !
   np = size(face_dcvdx,dim=1)
   !
-  if (.not. allocated(com_cv_ws)) then
-    allocate ( com_cv_ws(1:np,1:nq) )
-    !$ACC ENTER DATA CREATE(com_cv_ws)
-  else if (size(com_cv_ws,1) < np .or. size(com_cv_ws,2) /= nq) then
-    !$ACC EXIT DATA DELETE(com_cv_ws)
-    deallocate ( com_cv_ws )
-    allocate ( com_cv_ws(1:np,1:nq) )
-    !$ACC ENTER DATA CREATE(com_cv_ws)
-  end if
-  if (.not. allocated(com_gp_ws)) then
-    allocate ( com_gp_ws(1:np,1:ng) )
-    !$ACC ENTER DATA CREATE(com_gp_ws)
-  else if (size(com_gp_ws,1) < np .or. size(com_gp_ws,2) /= ng) then
-    !$ACC EXIT DATA DELETE(com_gp_ws)
-    deallocate ( com_gp_ws )
-    allocate ( com_gp_ws(1:np,1:ng) )
-    !$ACC ENTER DATA CREATE(com_gp_ws)
-  end if
-  if (.not. allocated(com_dcvdx_ws)) then
-    allocate ( com_dcvdx_ws(1:np,1:3,1:nq) )
-    !$ACC ENTER DATA CREATE(com_dcvdx_ws)
-  else if (size(com_dcvdx_ws,1) < np .or. &
-           size(com_dcvdx_ws,2) /= 3 .or. &
-           size(com_dcvdx_ws,3) /= nq) then
-    !$ACC EXIT DATA DELETE(com_dcvdx_ws)
-    deallocate ( com_dcvdx_ws )
-    allocate ( com_dcvdx_ws(1:np,1:3,1:nq) )
-    !$ACC ENTER DATA CREATE(com_dcvdx_ws)
-  end if
-  if (.not. allocated(com_vflx_ws)) then
-    allocate ( com_vflx_ws(1:np,1:3,1:nq) )
-    !$ACC ENTER DATA CREATE(com_vflx_ws)
-  else if (size(com_vflx_ws,1) < np .or. &
-           size(com_vflx_ws,2) /= 3 .or. &
-           size(com_vflx_ws,3) /= nq) then
-    !$ACC EXIT DATA DELETE(com_vflx_ws)
-    deallocate ( com_vflx_ws )
-    allocate ( com_vflx_ws(1:np,1:3,1:nq) )
-    !$ACC ENTER DATA CREATE(com_vflx_ws)
-  end if
+  allocate ( com_cv(1:np,1:nq) )
+  allocate ( com_gp(1:np,1:ng) )
+  allocate ( com_dcvdx(1:np,1:3,1:nq) )
+  allocate ( com_vflx(1:np,1:3,1:nq) )
+  !
+  !$ACC DATA CREATE(com_cv,com_gp,com_dcvdx,com_vflx)
   !
   !$ACC PARALLEL LOOP COLLAPSE(2) &
-  !$ACC&              PRESENT(facenrm,face_cv,face_dcvdx,com_cv_ws,com_dcvdx_ws)
+  !$ACC&              PRESENT(facenrm,face_cv,face_dcvdx,com_cv,com_dcvdx)
   do m = 1,nq
     do n = n1,n2
       !
@@ -1554,7 +1516,7 @@ continue
       !
       ! Get the common solution at the interface using a simple average
       !
-      com_cv_ws(n,m) = half*(lcv + rcv)
+      com_cv(n,m) = half*(lcv + rcv)
       !
       ! Apply the averaging operator {{.}} to the gradients
       !
@@ -1574,9 +1536,9 @@ continue
       !
       ! Finally, compute the directional common interface gradients
       !
-      com_dcvdx_ws(n,1,m) = vavex + LDG_beta(1)*vjump + penalty*unx
-      com_dcvdx_ws(n,2,m) = vavey + LDG_beta(2)*vjump + penalty*uny
-      com_dcvdx_ws(n,3,m) = vavez + LDG_beta(3)*vjump + penalty*unz
+      com_dcvdx(n,1,m) = vavex + LDG_beta(1)*vjump + penalty*unx
+      com_dcvdx(n,2,m) = vavey + LDG_beta(2)*vjump + penalty*uny
+      com_dcvdx(n,3,m) = vavez + LDG_beta(3)*vjump + penalty*unz
       !
     end do
   end do
@@ -1584,29 +1546,29 @@ continue
   ! Update the common thermodynamic and transport properties from
   ! the common solution
   !
-  call update_thermo_properties(n1,n2,com_cv_ws,com_gp_ws, &
+  call update_thermo_properties(n1,n2,com_cv,com_gp, &
                                 loc="face",caller_name=pname)
-  call update_transport_properties(n1,n2,com_cv_ws,com_gp_ws)
+  call update_transport_properties(n1,n2,com_cv,com_gp)
   !
   ! Compute the common viscous flux vector using
   ! the common solution and common gradient
   !
-  call visc_flx_cv_gpu_3d(n1,n2,com_cv_ws,com_gp_ws,com_dcvdx_ws,com_vflx_ws)
+  call visc_flx_cv_gpu_3d(n1,n2,com_cv,com_gp,com_dcvdx,com_vflx)
   !
   ! Subtract the common viscous fluxes from the common
   ! inviscid fluxes already stored within return_value
   !
   !$ACC PARALLEL LOOP COLLAPSE(2) &
-  !$ACC&              PRESENT(facenrm,return_value,com_vflx_ws)
+  !$ACC&              PRESENT(facenrm,return_value,com_vflx)
   do m = 1,nq
     do n = n1,n2
       !
       ! Use area face normals to compute the final common
       ! viscous flux normal to the face at this flux point
       !
-      vflux = facenrm(1,n)*com_vflx_ws(n,1,m) &
-            + facenrm(2,n)*com_vflx_ws(n,2,m) &
-            + facenrm(3,n)*com_vflx_ws(n,3,m)
+      vflux = facenrm(1,n)*com_vflx(n,1,m) &
+            + facenrm(2,n)*com_vflx(n,2,m) &
+            + facenrm(3,n)*com_vflx(n,3,m)
       !
       ! Subtract the common viscous flux from the common
       ! inviscid flux already stored within return_value
@@ -1615,6 +1577,12 @@ continue
       !
     end do
   end do
+  !
+  !$ACC END DATA
+  deallocate ( com_vflx )
+  deallocate ( com_dcvdx )
+  deallocate ( com_gp )
+  deallocate ( com_cv )
   !
 end subroutine common_vflx_ave_sol_and_grad_gpu_3d
 !
@@ -1644,6 +1612,12 @@ subroutine common_vflx_ave_sol_and_grad_gpu_2d(n1,n2,facenrm,face_cv, &
   real(wp) :: rnx,unx,ldx,rdx,vavex
   real(wp) :: rny,uny,ldy,rdy,vavey
   !
+  !.. Local Allocatable Arrays ..
+  real(wp), allocatable :: com_cv(:,:)
+  real(wp), allocatable :: com_gp(:,:)
+  real(wp), allocatable :: com_dcvdx(:,:,:)
+  real(wp), allocatable :: com_vflx(:,:,:)
+  !
   !.. Local Parameters ..
   character(len=*), parameter :: pname = "common_vflx_ave_sol_and_grad_gpu_2d"
   !
@@ -1651,49 +1625,15 @@ continue
   !
   np = size(face_dcvdx,dim=1)
   !
-  if (.not. allocated(com_cv_ws)) then
-    allocate ( com_cv_ws(1:np,1:nq) )
-    !$ACC ENTER DATA CREATE(com_cv_ws)
-  else if (size(com_cv_ws,1) < np .or. size(com_cv_ws,2) /= nq) then
-    !$ACC EXIT DATA DELETE(com_cv_ws)
-    deallocate ( com_cv_ws )
-    allocate ( com_cv_ws(1:np,1:nq) )
-    !$ACC ENTER DATA CREATE(com_cv_ws)
-  end if
-  if (.not. allocated(com_gp_ws)) then
-    allocate ( com_gp_ws(1:np,1:ng) )
-    !$ACC ENTER DATA CREATE(com_gp_ws)
-  else if (size(com_gp_ws,1) < np .or. size(com_gp_ws,2) /= ng) then
-    !$ACC EXIT DATA DELETE(com_gp_ws)
-    deallocate ( com_gp_ws )
-    allocate ( com_gp_ws(1:np,1:ng) )
-    !$ACC ENTER DATA CREATE(com_gp_ws)
-  end if
-  if (.not. allocated(com_dcvdx_ws)) then
-    allocate ( com_dcvdx_ws(1:np,1:2,1:nq) )
-    !$ACC ENTER DATA CREATE(com_dcvdx_ws)
-  else if (size(com_dcvdx_ws,1) < np .or. &
-           size(com_dcvdx_ws,2) /= 2 .or. &
-           size(com_dcvdx_ws,3) /= nq) then
-    !$ACC EXIT DATA DELETE(com_dcvdx_ws)
-    deallocate ( com_dcvdx_ws )
-    allocate ( com_dcvdx_ws(1:np,1:2,1:nq) )
-    !$ACC ENTER DATA CREATE(com_dcvdx_ws)
-  end if
-  if (.not. allocated(com_vflx_ws)) then
-    allocate ( com_vflx_ws(1:np,1:2,1:nq) )
-    !$ACC ENTER DATA CREATE(com_vflx_ws)
-  else if (size(com_vflx_ws,1) < np .or. &
-           size(com_vflx_ws,2) /= 2 .or. &
-           size(com_vflx_ws,3) /= nq) then
-    !$ACC EXIT DATA DELETE(com_vflx_ws)
-    deallocate ( com_vflx_ws )
-    allocate ( com_vflx_ws(1:np,1:2,1:nq) )
-    !$ACC ENTER DATA CREATE(com_vflx_ws)
-  end if
+  allocate ( com_cv(1:np,1:nq) )
+  allocate ( com_gp(1:np,1:ng) )
+  allocate ( com_dcvdx(1:np,1:2,1:nq) )
+  allocate ( com_vflx(1:np,1:2,1:nq) )
+  !
+  !$ACC DATA CREATE(com_cv,com_gp,com_dcvdx,com_vflx)
   !
   !$ACC PARALLEL LOOP COLLAPSE(2) &
-  !$ACC&              PRESENT(facenrm,face_cv,face_dcvdx,com_cv_ws,com_dcvdx_ws)
+  !$ACC&              PRESENT(facenrm,face_cv,face_dcvdx,com_cv,com_dcvdx)
   do m = 1,nq
     do n = n1,n2
       !
@@ -1714,7 +1654,7 @@ continue
       !
       ! Get the common solution at the interface using a simple average
       !
-      com_cv_ws(n,m) = half*(lcv + rcv)
+      com_cv(n,m) = half*(lcv + rcv)
       !
       ! Apply the averaging operator {{.}} to the gradients
       !
@@ -1733,8 +1673,8 @@ continue
       !
       ! Finally, compute the directional common interface gradients
       !
-      com_dcvdx_ws(n,1,m) = vavex + LDG_beta(1)*vjump + penalty*unx
-      com_dcvdx_ws(n,2,m) = vavey + LDG_beta(2)*vjump + penalty*uny
+      com_dcvdx(n,1,m) = vavex + LDG_beta(1)*vjump + penalty*unx
+      com_dcvdx(n,2,m) = vavey + LDG_beta(2)*vjump + penalty*uny
       !
     end do
   end do
@@ -1742,27 +1682,27 @@ continue
   ! Update the common thermodynamic and transport properties from
   ! the common solution
   !
-  call update_thermo_properties(n1,n2,com_cv_ws,com_gp_ws, &
+  call update_thermo_properties(n1,n2,com_cv,com_gp, &
                                 loc="face",caller_name=pname)
-  call update_transport_properties(n1,n2,com_cv_ws,com_gp_ws)
+  call update_transport_properties(n1,n2,com_cv,com_gp)
   !
   ! Compute the common viscous flux vector using
   ! the common solution and common gradient
   !
-  call visc_flx_cv_gpu_2d(n1,n2,com_cv_ws,com_gp_ws,com_dcvdx_ws,com_vflx_ws)
+  call visc_flx_cv_gpu_2d(n1,n2,com_cv,com_gp,com_dcvdx,com_vflx)
   !
   ! Subtract the common viscous fluxes from the common
   ! inviscid fluxes already stored within return_value
   !
   !$ACC PARALLEL LOOP COLLAPSE(2) &
-  !$ACC&              PRESENT(facenrm,return_value,com_vflx_ws)
+  !$ACC&              PRESENT(facenrm,return_value,com_vflx)
   do m = 1,nq
     do n = n1,n2
       !
       ! Use area face normals to compute the final common
       ! viscous flux normal to the face at this flux point
       !
-      vflux = facenrm(1,n)*com_vflx_ws(n,1,m) + facenrm(2,n)*com_vflx_ws(n,2,m)
+      vflux = facenrm(1,n)*com_vflx(n,1,m) + facenrm(2,n)*com_vflx(n,2,m)
       !
       ! Subtract the common viscous flux from the common
       ! inviscid flux already stored within return_value
@@ -1771,6 +1711,12 @@ continue
       !
     end do
   end do
+  !
+  !$ACC END DATA
+  deallocate ( com_vflx )
+  deallocate ( com_dcvdx )
+  deallocate ( com_gp )
+  deallocate ( com_cv )
   !
 end subroutine common_vflx_ave_sol_and_grad_gpu_2d
 !
@@ -1799,6 +1745,12 @@ end subroutine common_vflx_ave_sol_and_grad_gpu_2d
   real(wp) :: lcv,rcv,vjump,penalty
   real(wp) :: rnx,ldx,rdx,vavex
   !
+  !.. Local Allocatable Arrays ..
+  real(wp), allocatable :: com_cv(:,:)
+  real(wp), allocatable :: com_gp(:,:)
+  real(wp), allocatable :: com_dcvdx(:,:,:)
+  real(wp), allocatable :: com_vflx(:,:,:)
+  !
   !.. Local Parameters ..
   character(len=*), parameter :: pname = "common_vflx_ave_sol_and_grad_gpu_1d"
   !
@@ -1806,49 +1758,15 @@ continue
   !
   np = size(face_dcvdx,dim=1)
   !
-  if (.not. allocated(com_cv_ws)) then
-    allocate ( com_cv_ws(1:np,1:nq) )
-    !$ACC ENTER DATA CREATE(com_cv_ws)
-  else if (size(com_cv_ws,1) < np .or. size(com_cv_ws,2) /= nq) then
-    !$ACC EXIT DATA DELETE(com_cv_ws)
-    deallocate ( com_cv_ws )
-    allocate ( com_cv_ws(1:np,1:nq) )
-    !$ACC ENTER DATA CREATE(com_cv_ws)
-  end if
-  if (.not. allocated(com_gp_ws)) then
-    allocate ( com_gp_ws(1:np,1:ng) )
-    !$ACC ENTER DATA CREATE(com_gp_ws)
-  else if (size(com_gp_ws,1) < np .or. size(com_gp_ws,2) /= ng) then
-    !$ACC EXIT DATA DELETE(com_gp_ws)
-    deallocate ( com_gp_ws )
-    allocate ( com_gp_ws(1:np,1:ng) )
-    !$ACC ENTER DATA CREATE(com_gp_ws)
-  end if
-  if (.not. allocated(com_dcvdx_ws)) then
-    allocate ( com_dcvdx_ws(1:np,1:1,1:nq) )
-    !$ACC ENTER DATA CREATE(com_dcvdx_ws)
-  else if (size(com_dcvdx_ws,1) < np .or. &
-           size(com_dcvdx_ws,2) /= 1 .or. &
-           size(com_dcvdx_ws,3) /= nq) then
-    !$ACC EXIT DATA DELETE(com_dcvdx_ws)
-    deallocate ( com_dcvdx_ws )
-    allocate ( com_dcvdx_ws(1:np,1:1,1:nq) )
-    !$ACC ENTER DATA CREATE(com_dcvdx_ws)
-  end if
-  if (.not. allocated(com_vflx_ws)) then
-    allocate ( com_vflx_ws(1:np,1:1,1:nq) )
-    !$ACC ENTER DATA CREATE(com_vflx_ws)
-  else if (size(com_vflx_ws,1) < np .or. &
-           size(com_vflx_ws,2) /= 1 .or. &
-           size(com_vflx_ws,3) /= nq) then
-    !$ACC EXIT DATA DELETE(com_vflx_ws)
-    deallocate ( com_vflx_ws )
-    allocate ( com_vflx_ws(1:np,1:1,1:nq) )
-    !$ACC ENTER DATA CREATE(com_vflx_ws)
-  end if
+  allocate ( com_cv(1:np,1:nq) )
+  allocate ( com_gp(1:np,1:ng) )
+  allocate ( com_dcvdx(1:np,1:1,1:nq) )
+  allocate ( com_vflx(1:np,1:1,1:nq) )
+  !
+  !$ACC DATA CREATE(com_cv,com_gp,com_dcvdx,com_vflx)
   !
   !$ACC PARALLEL LOOP COLLAPSE(2) &
-  !$ACC&              PRESENT(facenrm,face_cv,face_dcvdx,com_cv_ws,com_dcvdx_ws)
+  !$ACC&              PRESENT(facenrm,face_cv,face_dcvdx,com_cv,com_dcvdx)
   do m = 1,nq
     do n = n1,n2
       !
@@ -1862,7 +1780,7 @@ continue
       !
       ! Get the common solution at the interface using a simple average
       !
-      com_cv_ws(n,m) = half*(lcv + rcv)
+      com_cv(n,m) = half*(lcv + rcv)
       !
       ! Apply the averaging operator {{.}} to the gradients
       !
@@ -1880,7 +1798,7 @@ continue
       !
       ! Finally, compute the directional common interface gradients
       !
-      com_dcvdx_ws(n,1,m) = vavex + LDG_beta(1)*vjump + penalty*rnx
+      com_dcvdx(n,1,m) = vavex + LDG_beta(1)*vjump + penalty*rnx
       !
     end do
   end do
@@ -1888,20 +1806,20 @@ continue
   ! Update the common thermodynamic and transport properties from
   ! the common solution
   !
-  call update_thermo_properties(n1,n2,com_cv_ws,com_gp_ws, &
+  call update_thermo_properties(n1,n2,com_cv,com_gp, &
                                 loc="face",caller_name=pname)
-  call update_transport_properties(n1,n2,com_cv_ws,com_gp_ws)
+  call update_transport_properties(n1,n2,com_cv,com_gp)
   !
   ! Compute the common viscous flux vector using
   ! the common solution and common gradient
   !
-  call visc_flx_cv_gpu_1d(n1,n2,com_cv_ws,com_gp_ws,com_dcvdx_ws,com_vflx_ws)
+  call visc_flx_cv_gpu_1d(n1,n2,com_cv,com_gp,com_dcvdx,com_vflx)
   !
   ! Subtract the common viscous fluxes from the common
   ! inviscid fluxes already stored within return_value
   !
   !$ACC PARALLEL LOOP COLLAPSE(2) &
-  !$ACC&              PRESENT(facenrm,return_value,com_vflx_ws)
+  !$ACC&              PRESENT(facenrm,return_value,com_vflx)
   do m = 1,nq
     do n = n1,n2
       !
@@ -1910,10 +1828,16 @@ continue
       ! and subtract it from the common inviscid flux
       ! already stored within return_value
       !
-      return_value(n,m) = return_value(n,m) - facenrm(1,n)*com_vflx_ws(n,1,m)
+      return_value(n,m) = return_value(n,m) - facenrm(1,n)*com_vflx(n,1,m)
       !
     end do
   end do
+  !
+  !$ACC END DATA
+  deallocate ( com_vflx )
+  deallocate ( com_dcvdx )
+  deallocate ( com_gp )
+  deallocate ( com_cv )
   !
 end subroutine common_vflx_ave_sol_and_grad_gpu_1d
 !

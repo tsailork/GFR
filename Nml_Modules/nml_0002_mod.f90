@@ -1116,6 +1116,7 @@ subroutine ionml_numerics()
   use ovar, only : loc_error_pts
   use ovar, only : all_orders
   use ovar, only : all_points
+  use ovar, only : persistent_workspaces
   !
   ! FORCE GLOBAL ORDER
   namelist / nml_numerics / all_orders
@@ -1144,6 +1145,8 @@ subroutine ionml_numerics()
   namelist / nml_numerics / combine_common_flux_projections
   ! BASE FR OPTIONS
   namelist / nml_numerics / correction_function
+  ! WORKSPACE MEMORY MANAGEMENT (-1 = auto, 0 = off, 1 = on)
+  namelist / nml_numerics / persistent_workspaces
   !
 continue
   !
@@ -1187,6 +1190,8 @@ continue
                 combine_common_flux_projections , 0                       )
       call set('Correction_Function            ',                         &
                 correction_function             , Correction_gDG          )
+      call set('Persistent_Workspaces          ',                         &
+                persistent_workspaces           ,-1                       )
       !
       call iow_footer()
     case ( NMLaction_Read )
