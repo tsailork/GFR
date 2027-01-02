@@ -1005,6 +1005,9 @@ continue
     call update_thermo_tpg_sp(n1,n2,cv,gp)
     call pure_debug_timer( stop_timer,"update_thermo_tpg_sp")
 #else
+    ! Active fallback when compiled with -DDISABLE_PURE (e.g., OPT_DEBUG_MODE=ON)
+    ! to preserve impure Newton diagnostics/tracebacks
+    ! (traceback_unconverged_newton_temps = T).
     call pure_debug_timer(start_timer,"update_mixture_density")
     call update_mixture_density(n1,n2,cv)
     call pure_debug_timer( stop_timer,"update_mixture_density")

@@ -22,11 +22,6 @@ module transport_mod
   real(wp), allocatable, save :: wilke_rrmw(:,:)
   real(wp), allocatable, save :: wilke_denomi(:,:)
   !
-  real(wp), allocatable, save :: xi_ws(:,:)
-  real(wp), allocatable, save :: rmui_ws(:,:)
-  real(wp), allocatable, save :: rmci_ws(:,:)
-  real(wp), allocatable, save :: phi_sum_ws(:,:)
-  !
   real(wp), save :: visc_temp_min = 10.0_wp
   real(wp), save :: cond_temp_min = 10.0_wp
   !
@@ -331,6 +326,12 @@ subroutine update_transport_properties_sp(n1,n2,cv,gp)
   integer  :: n
   real(wp) :: Pr_inv,cp_divided_by_Pr
   !
+  !.. Local Allocatable Arrays ..
+  real(wp), allocatable, save :: xi(:,:)
+  real(wp), allocatable, save :: rmui(:,:)
+  real(wp), allocatable, save :: rmci(:,:)
+  real(wp), allocatable, save :: phi_sum(:,:)
+  !
   !.. Local Parameters ..
   character(len=*), parameter :: pname = "update_transport_properties_sp"
   !
@@ -340,41 +341,41 @@ continue
   !
   if (ncs > 0) then
     !
-    ! Ensure persistent grow-only module workspaces have capacity >= n2
+    ! Ensure persistent grow-only workspaces have capacity >= n2
     !
-    if (.not. allocated(xi_ws)) then
-      allocate ( xi_ws(1:n2,1:ncs) )
-    else if (size(xi_ws,1) < n2 .or. size(xi_ws,2) < ncs) then
-      deallocate ( xi_ws )
-      allocate ( xi_ws(1:n2,1:ncs) )
+    if (.not. allocated(xi)) then
+      allocate ( xi(1:n2,1:ncs) )
+    else if (size(xi,1) < n2 .or. size(xi,2) < ncs) then
+      deallocate ( xi )
+      allocate ( xi(1:n2,1:ncs) )
     end if
     !
-    if (.not. allocated(rmui_ws)) then
-      allocate ( rmui_ws(1:n2,1:ncs) )
-    else if (size(rmui_ws,1) < n2 .or. size(rmui_ws,2) < ncs) then
-      deallocate ( rmui_ws )
-      allocate ( rmui_ws(1:n2,1:ncs) )
+    if (.not. allocated(rmui)) then
+      allocate ( rmui(1:n2,1:ncs) )
+    else if (size(rmui,1) < n2 .or. size(rmui,2) < ncs) then
+      deallocate ( rmui )
+      allocate ( rmui(1:n2,1:ncs) )
     end if
     !
-    if (.not. allocated(phi_sum_ws)) then
-      allocate ( phi_sum_ws(1:n2,1:ncs) )
-    else if (size(phi_sum_ws,1) < n2 .or. size(phi_sum_ws,2) < ncs) then
-      deallocate ( phi_sum_ws )
-      allocate ( phi_sum_ws(1:n2,1:ncs) )
+    if (.not. allocated(phi_sum)) then
+      allocate ( phi_sum(1:n2,1:ncs) )
+    else if (size(phi_sum,1) < n2 .or. size(phi_sum,2) < ncs) then
+      deallocate ( phi_sum )
+      allocate ( phi_sum(1:n2,1:ncs) )
     end if
     !
     ! 1. Compute the mole fraction of each species
     !
-    call compute_mole_fractions(n1,n2,cv,xi_ws)
+    call compute_mole_fractions(n1,n2,cv,xi)
     !
     ! 2. Compute the species molecular viscosities
     !
-    call compute_species_viscosities(n1,n2,gp(:,ntemp),rmui_ws, &
+    call compute_species_viscosities(n1,n2,gp(:,ntemp),rmui, &
                                      imodel=Transport_Model)
     !
     ! 3. Compute the mixture molecular viscosity
     !
-    call compute_mixture_viscosity(n1,n2,rmui_ws,xi_ws,phi_sum_ws,gp(:,nvisc))
+    call compute_mixture_viscosity(n1,n2,rmui,xi,phi_sum,gp(:,nvisc))
     !
     ! 4. Compute the species molecular thermal conductivities if the
     !    mixture molecular thermal conductivity model requires them
@@ -383,17 +384,17 @@ continue
       !
       ! Ensure persistent workspace for species molecular conductivity
       !
-      if (.not. allocated(rmci_ws)) then
-        allocate ( rmci_ws(1:n2,1:ncs) )
-      else if (size(rmci_ws,1) < n2 .or. size(rmci_ws,2) < ncs) then
-        deallocate ( rmci_ws )
-        allocate ( rmci_ws(1:n2,1:ncs) )
+      if (.not. allocated(rmci)) then
+        allocate ( rmci(1:n2,1:ncs) )
+      else if (size(rmci,1) < n2 .or. size(rmci,2) < ncs) then
+        deallocate ( rmci )
+        allocate ( rmci(1:n2,1:ncs) )
       end if
       !
-      call compute_species_conductivities(n1,n2,gp(:,ntemp),rmci_ws, &
+      call compute_species_conductivities(n1,n2,gp(:,ntemp),rmci, &
                                           imodel=Transport_Model)
       !
-      call compute_mixture_conductivity(n1,n2,rmci_ws,xi_ws,phi_sum_ws, &
+      call compute_mixture_conductivity(n1,n2,rmci,xi,phi_sum, &
                                         gp(:,ncond),imodel=cond_mix_model)
       !
     else
